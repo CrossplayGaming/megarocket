@@ -1,4 +1,6 @@
-# Megarocket 2.0
+# Megarocket 2.0.1
+
+[What changed, checks and known differences](docs/POLISH_2_0_1.md)
 
 All seven Commander Keen games in one program, for Windows and Android: Keen 1, 2 and 3 (*Invasion of
 the Vorticons*), Keen 4, 5 and 6 (*Goodbye, Galaxy!* and *Aliens Ate My Baby Sitter!*) and *Keen Dreams*.
@@ -8,7 +10,7 @@ its reconstructed source and runs in Godot 4. It is checked against the DOS orig
 by picture and frame timing by frame timing, on recorded play sessions. On top of that faithful core it
 adds what a modern player expects:
 
-- **Classic or Enhanced.** Classic is the original, pixel for pixel. Enhanced adds native resolution,
+- **Classic or Enhanced.** Classic targets the original picture and timing. Enhanced adds native resolution,
   widescreen, smooth motion, quicksave and fixes for the originals' known bugs, each a setting of its own.
 - **Controller and touch first.** Every screen works with a gamepad; Android has touch controls.
 - **Keen's Closet.** Dress Keen: simple colour looks for his helmet, shirt, pants and shoes (the shading
@@ -20,8 +22,8 @@ adds what a modern player expects:
   - platforms, poles and ramps dragged out to length, ground drawn in each game's own materials with its
     edges and corners fitted, and background patterns painted seamlessly;
   - a door asks for its key or gem, and links itself;
-  - each game's own sounds and little animations as you build, a recently used strip, and a short
-    first-time tour.
+  - each game's own sounds and little animations as you build, recently used parts, a first ledge
+    you can paint straight away and an optional guided tour.
 
   It is all worked out from your own copies of the games when you open them.
 

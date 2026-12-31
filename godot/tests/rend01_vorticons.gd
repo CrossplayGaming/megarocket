@@ -253,6 +253,12 @@ func _game(root: String, game: String, levels: Array, seconds: float, out: Strin
 	g.obon.y = (g.oy + 2) << 12
 	var kept: bool = not g.RemoveInactive()
 	r["rules"] = [wakes, kept]
+	if wide == 0:
+		vm.on_display = Callable()
+		vm.time_limit = vm.now + DosMachine.seconds_to_units(10.0)
+		vm.limit_fired = false
+		g.exited = false
+		_direct_pictures(g, renderer, game)
 	vm.int8 = Callable()
 	vm.int9 = Callable()
 	vm.on_display = Callable()
@@ -260,6 +266,33 @@ func _game(root: String, game: String, levels: Array, seconds: float, out: Strin
 	g.after_startup = Callable()
 	g.vm = null
 	return r
+
+
+## REND-01R: unlike the RF_Place calls, these pictures are drawn after the refresh.
+## Compare raw indices even under a fade. No windows or card pixels go into the lists.
+func _direct_pictures(g: VortActs, renderer: VortDrawRenderer, game: String) -> void:
+	g.ReadLevel(g.WORLDMAP)
+	g.originx = 61 * g.PIXGLOBAL    # include byte offset, fine pan and a partial row
+	g.originy = 35 * g.PIXGLOBAL
+	g.RF_ForceRefresh()
+	g.RF_Clear()
+	g.RF_Refresh()
+	var before: PackedByteArray = g.vm.card.compose()
+	var time: float = g.draw_list.t
+	g.DrawPic(16, 80, g.P.GAMEOVERPIC)
+	var after: PackedByteArray = g.vm.card.compose()
+	t.ok("%s: a direct picture updates the displayed list" % game, before != after and g.draw_list.t != time
+			and renderer.render(g, g.draw_list) == after and VortDrawLayout.compose(g, VortDrawLayout.ops(g, g.draw_list)) == after)
+	if game == "keen1":
+		g.DrawPicFile("FINALE.CK1")
+		var full: PackedByteArray = g.vm.card.compose()
+		g.ReadLevel(g.WORLDMAP)    # the picture's source buffer has been reused
+		t.ok("Keen 1: full picture survives a level load", full != after and renderer.render(g, g.draw_list) == full
+				and VortDrawLayout.compose(g, VortDrawLayout.ops(g, g.draw_list)) == full)
+		g.DrawPic(14, 0, g.P.WINDONPIC)
+		var lit: PackedByteArray = g.vm.card.compose()
+		t.ok("Keen 1: house lights drawn over the full picture", full != lit and renderer.render(g, g.draw_list) == lit
+				and VortDrawLayout.compose(g, VortDrawLayout.ops(g, g.draw_list)) == lit)
 
 
 ## Where REND-03's half-way picture has its view, in world pixels (the layout's own rule).

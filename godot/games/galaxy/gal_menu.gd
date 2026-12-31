@@ -59,6 +59,8 @@ class US_CardItem:
 	var state: int = 0           # US_CardItemState (uint16_t)
 	var shortcutKey: int = 0     # IN_ScanCode
 	var caption: String = ""     # "" for NULL
+	var hint: String = ""        # the cheat card's line below the list
+	var toggle: String = ""      # the cheat card's right-aligned ON / OFF
 	var command: int = 0         # US_CardCommand
 	var subMenu: US_Card = null
 	var x: int = 0
@@ -69,6 +71,8 @@ class US_CardItem:
 		state = o.state
 		shortcutKey = o.shortcutKey
 		caption = o.caption
+		hint = o.hint
+		toggle = o.toggle
 		command = o.command
 		subMenu = o.subMenu
 		x = o.x
@@ -249,60 +253,31 @@ func CK_US_DrawSavegameItemBorder(item: US_CardItem) -> void:
 
 ## (static in ck_us_2.c)
 func US_LoadMain(i: int, fromMenu: bool) -> bool:
-	var error: int = 0
-	var fp: FS_File = null
-	var fname: String = ""
-	var e: US_Savefile = null
-
-	e = us_savefiles[i]
-	fname = US_GetSavefileName(i)
-	fp = FS_OpenUserFile(fname)
+	if i < 0 or i >= us_savefiles.size():
+		return false
+	var fp: FS_File = FS_OpenUserFile(US_GetSavefileName(i))
+	var entry: US_Savefile = null
+	var loaded: bool = false
 	if FS_IsFileValid(fp):
-		# Omnispeak - reading US_Savefile fields one-by-one
-		# for cross-platform support
-		# (each field is stored only when it was read whole; C's fread may
-		# leave part of a short field in the record)
-		var read_ok: bool = false
-		var b: PackedByteArray = FS_Read(4, 1, fp)    # e->id
-		if b.size() == 4:
-			e.id = _cstr(b, 0, 4)
-			var r: PackedInt64Array = FS_ReadInt16LE(1, fp)
-			if r.size() == 1:
-				e.printXOffset = u16(r[0])
-				var u: Array = FS_ReadBoolFrom16LE(1, fp)
-				if u.size() == 1:
-					e.used = u[0]
-					b = FS_Read(US_MAX_SAVEDGAMENAME_LEN + 1, 1, fp)    # e->name
-					if b.size() == US_MAX_SAVEDGAMENAME_LEN + 1:
-						e.name = _cstr(b, 0, US_MAX_SAVEDGAMENAME_LEN + 1)
-						b = FS_Read(1, 1, fp)    # One byte of struct padding
-						read_ok = b.size() == 1
-		if read_ok:
-			if p_load_game != &"" and not call(p_load_game, fp, fromMenu):
-				load_game_error = 1
-				# (errno: whatever the last failing call left; 0 makes the
-				# load count as done below, as in C)
-				error = errno
-				USL_HandleError(error)
-		else:
-			error = errno
-			USL_HandleError(error)
+		entry = _save_header(fp.data)
+		if entry != null and p_load_game != &"":
+			fp.pos = SAVE_HEADER_SIZE
+			loaded = call(p_load_game, fp, fromMenu)
 		FS_CloseFile(fp)
-	else:
-		error = errno
-		USL_HandleError(error)
 
-	if error != 0:
+	# A short read need not set errno. Only publish the slot on success.
+	# load_game_error means abort the current game, which is still intact.
+	if not loaded:
+		if options != null:
+			USL_CtlDialog("Could not load.", "Check the save or try another slot.", "Press a key.")
 		CK_Cross_LogMessage(CK_LOG_MSG_ERROR, "US_LoadMain: Failed to load savegame %d\n" % i)
 		return false
-	else:
-		ck_startingSavedGame = 1
-		e.used = true
-		in_Paused = true
-		# (the window reads PAUSED, as the original's: omnispeak's GAME LOADED is in none of the three
-		# programs, keen4 and keen5 scr_end, SCR-01; with a player too, J-53)
-		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "US_LoadMain: Loaded savegame %d\n" % i)
-		return true
+	us_savefiles[i] = entry
+	ck_startingSavedGame = 1
+	in_Paused = true
+	# The original's window reads PAUSED (keen4 and keen5 scr_end, SCR-01, J-53).
+	CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "US_LoadMain: Loaded savegame %d\n" % i)
+	return true
 
 
 func USL_ConfirmQuick(saving: bool, quickSaveSlot: int) -> bool:
@@ -356,10 +331,8 @@ func load_savegame_item(item: US_CardItem) -> void:
 		# (QUICKSAVE_ENABLED's CFG_SetConfigInt("quickSaveSlot", i) is not in the vanilla build)
 		USL_LoadSaveMessage("Loading", (us_savefiles[i] as US_Savefile).name)
 		if not US_LoadMain(i, true):
-			# is this condition right?
-			load_game_error = 1
-			us_currentCommand = US_Comm_None    # ? last command ?
-			command_confirmed = false           # ? command success state ?
+			us_currentCommand = US_Comm_None
+			command_confirmed = false
 		US_DrawCards()
 
 
@@ -439,21 +412,19 @@ func US_SaveMain(i: int) -> bool:
 			if p_save_game != &"":
 				n = call(p_save_game, fp)
 				if not n:
-					# (errno as the last failing call left it; 0 counts as saved, as in C)
-					error = errno
-					USL_HandleError(error)
+					error = 8
 		else:
-			error = 8 if errno == 2 else errno
-			USL_HandleError(error)
-		FS_CloseFile(fp)
+			error = 8
+		if not FS_CloseFile(fp, error == 0):
+			error = 8
 	else:
-		error = 8 if errno == 2 else errno
-		USL_HandleError(error)
+		error = 8
 
-	# Delete the file if an error occurred
 	if error != 0:
-		remove(fname)
-		e.used = false
+		# Restore the old slot's name as well as its bytes after a failed overwrite.
+		US_GetSavefiles()
+		if options != null:
+			USL_CtlDialog("Could not save.", "Check storage and try again.", "Press a key.")
 		CK_Cross_LogMessage(CK_LOG_MSG_ERROR, "US_SaveMain: Failed to save game %d\n" % i)
 		return false
 	else:
@@ -1370,6 +1341,11 @@ func USL_DrawCardItem(item: US_CardItem) -> void:
 		US_SetPrintColour(us_menu_disabledColour)
 
 	VHB_DrawPropString(item.caption, item.x + 8, item.y + 1, 1, US_GetPrintColour())
+	if item.toggle != "":
+		var colour: int = us_menu_disabledColour if item.toggle == "ON" and (item.state & US_IS_Disabled) == 0 else US_GetPrintColour()
+		VHB_DrawPropString(item.toggle, 230 - VH_MeasurePropString(item.toggle, 1)[0], item.y + 1, 1, colour)
+	if item.hint != "" and (item.state & US_IS_Selected) != 0:
+		_shell_draw_hint(item)
 
 	US_SetPrintColour(15)
 
@@ -2133,6 +2109,13 @@ func US_RunCards() -> void:
 			elif lastScan == IN_SC_DownArrow:
 				US_SelectNextItem()
 				action_taken = true
+			elif lastScan in [IN_SC_LeftArrow, IN_SC_RightArrow] and item.toggle != "":
+				# An immediate change with the arrows or D-pad. Confirm still uses the original dialog.
+				if (item.state & US_IS_Disabled) == 0:
+					var on: bool = CheatsModel.toggle(self, _shell_toggles[item.subMenu][0])
+					item.toggle = "ON" if on else "OFF"
+					USL_DrawCardItem(item)
+					action_taken = true
 			elif lastScan == IN_SC_Enter:
 				US_SelectCurrentItem()
 				action_taken = true
@@ -2216,6 +2199,19 @@ var _shell_toggles: Dictionary = {}
 var ck_us_displayMenu: US_Card = null
 
 
+## Update just the two lines below the watch's divider when the selection moves.
+func _shell_draw_hint(item: US_CardItem) -> void:
+	var can_toggle: bool = item.toggle != "" and (item.state & US_IS_Disabled) == 0
+	var keys: String = "Left/right toggle" if can_toggle else "Enter selects"
+	if (item.state & US_IS_Disabled) != 0:
+		keys = "Arrows move"
+	VHB_Bar(75, 135, 159, 15, us_menu_backgroundColour)
+	var w: int = VH_MeasurePropString(item.hint, 1)[0]
+	VHB_DrawPropString(item.hint, 74 + (160 - w) / 2, 135, 1, us_menu_disabledColour)
+	VHB_DrawPropString(keys, 78, 143, 1, us_menu_foregroundColour)
+	VHB_DrawPropString("Esc back", 230 - VH_MeasurePropString("Esc back", 1)[0], 143, 1, us_menu_foregroundColour)
+
+
 ## MENU-02 (docs/MENUS.md): MODE first on the OPTIONS card (SVGA COMPATIBILITY gone), and a DISPLAY card
 ## on CONFIGURE after MUSIC; CHEAT-01: a CHEATS card on MAIN after CONFIGURE (the toggles, then MORE
 ## CHEATS for the one-shots). Each row is an item reading "LABEL (VALUE)" (a one-shot: its label) that,
@@ -2272,24 +2268,31 @@ func CK_US_ShellCards() -> void:
 	for r: Dictionary in CheatsModel.rows(self, "once"):
 		more_items.append(_shell_row_item(r.key, "once"))
 	if CheatsModel.rows(self, "pick").any(func(r: Dictionary) -> bool: return r.key == "level_select"):
-		more_items.append(_us_item(US_ITEM_Submenu, 0, IN_SC_L, "LEVEL SELECT", US_Comm_None, _shell_level_cards()))
+		var levels: US_CardItem = _us_item(US_ITEM_Submenu, 0, IN_SC_L, "LEVEL SELECT", US_Comm_None, _shell_level_cards())
+		levels.hint = CheatsModel.hint("level_select", "galaxy")
+		more_items.append(levels)
 	# CHEAT-05: the originals' own codes, so they can be found (each says what it does when chosen)
 	var code_items: Array = []
 	for c: Array in CheatsModel.CODES.get("galaxy", []):
 		var item: US_CardItem = _shell_row_item("code:" + str(c[0]), "info")
 		item.caption = str(c[0])
+		item.hint = str(c[1])
 		code_items.append(item)
 	if not code_items.is_empty():
 		code_items.append(_us_item_end())
-		more_items.append(_us_item(US_ITEM_Submenu, 0, IN_SC_O, "ORIGINAL CODES", US_Comm_None,
-			_us_card(8, 0, "TEXT:ORIGINAL CODES", 0, code_items, &"", 0, 0, 0)))
+		var codes: US_CardItem = _us_item(US_ITEM_Submenu, 0, IN_SC_O, "ORIGINAL CODES", US_Comm_None,
+			_us_card(8, 0, "TEXT:ORIGINAL CODES", 0, code_items, &"", 0, 0, 0))
+		codes.hint = CheatsModel.hint("codes", "galaxy")
+		more_items.append(codes)
 	var cheat_items: Array = []
 	for r: Dictionary in CheatsModel.rows(self, "toggle"):
 		cheat_items.append(_shell_row_item(r.key, "cheat"))
 	if not more_items.is_empty():
 		more_items.append(_us_item_end())
 		var more: US_Card = _us_card(8, 0, "TEXT:MORE CHEATS", 0, more_items, &"", 0, 0, 0)
-		cheat_items.append(_us_item(US_ITEM_Submenu, 0, IN_SC_M, "MORE CHEATS", US_Comm_None, more))
+		var more_button: US_CardItem = _us_item(US_ITEM_Submenu, 0, IN_SC_M, "MORE CHEATS", US_Comm_None, more)
+		more_button.hint = "Items, levels and codes."
+		cheat_items.append(more_button)
 	if not cheat_items.is_empty():
 		cheat_items.append(_us_item_end())
 		ck_us_cheatsMenu = _us_card(8, 0, "TEXT:CHEATS", 0, cheat_items, &"", 0, 0, 0)
@@ -2479,7 +2482,9 @@ func _shell_level_cards() -> US_Card:
 	for i: int in range(pages.size() - 1, -1, -1):
 		var page: Array = pages[i]
 		if next != null:
-			page.append(_us_item(US_ITEM_Submenu, 0, IN_SC_M, "MORE LEVELS", US_Comm_None, next))
+			var more: US_CardItem = _us_item(US_ITEM_Submenu, 0, IN_SC_M, "MORE LEVELS", US_Comm_None, next)
+			more.hint = "Next page of levels."
+			page.append(more)
 		page.append(_us_item_end())
 		next = _us_card(8, 0, "TEXT:LEVEL SELECT", 0, page, &"", 0, 0, 0)
 	return next
@@ -2527,8 +2532,10 @@ func CK_US_ShellCaptions() -> void:
 		if kind == "warp":
 			if shell_in_game():
 				item.state &= ~US_IS_Disabled
+				item.hint = "Warp to level %s." % key.substr(6)
 			else:
 				item.state |= US_IS_Disabled
+				item.hint = "Start a game first."
 			continue
 		var r: Dictionary = rows.get(key if kind == "option" else "cheat:" + key, {})
 		if r.is_empty():
@@ -2537,10 +2544,12 @@ func CK_US_ShellCaptions() -> void:
 			"option":
 				item.caption = "%s (%s)" % [str(r.label).to_upper(), str(r.value).to_upper()]
 			"cheat":
-				item.caption = "%s (%s)" % [str(r.label).to_upper(), "ON" if r.value else "OFF"]
+				item.caption = str(r.label).to_upper()
+				item.toggle = "ON" if r.value else "OFF"
 			"once":
 				item.caption = str(r.label).to_upper()
 		if kind != "option":
+			item.hint = CheatsModel.hint(key, "galaxy") if r.enabled else r.why
 			if r.enabled:
 				item.state &= ~US_IS_Disabled
 			else:
@@ -2608,7 +2617,8 @@ func CK_US_ShellRowProc(msg: int, _item: US_CardItem) -> bool:
 			command_confirmed = true
 			return true
 	CK_US_ShellCaptions()
-	var caption: String = (_shell_toggles[us_currentCard][1] as US_CardItem).caption
+	var chosen: US_CardItem = _shell_toggles[us_currentCard][1]
+	var caption: String = chosen.caption + (" (%s)" % chosen.toggle if chosen.toggle != "" else "")
 	USL_CtlDialog(caption, said if said != "" else "Press any key", "")
 	return true
 
@@ -2623,6 +2633,10 @@ func shell_cheat_supported() -> Array:
 
 func shell_in_game() -> bool:
 	return game_in_progress != 0
+
+
+func shell_cheat_in_level() -> bool:
+	return ck_gameState.currentLevel != 0
 
 
 func shell_cheat_get(key: String) -> bool:
@@ -2664,10 +2678,10 @@ func shell_cheat_fire(key: String) -> String:
 			ck_gameState.ck5_securityCard = 1
 			for i: int in range(4):
 				ck_gameState.keyGems[i] = 1
-			return "All keys, 99 shots, 1 life"
+			return "Gems, 99 shots, 1 life"
 		"extra_lives":
 			var before: int = ck_gameState.numLives
-			ck_gameState.numLives = s16(mini(before + CheatsModel.EXTRA_LIVES, CheatsModel.MAX_LIVES))
+			ck_gameState.numLives = CheatsModel.add_lives(before)
 			return "%d lives" % ck_gameState.numLives if ck_gameState.numLives != before else "Lives are full"
 		"skip_level":
 			if ck_gameState.currentLevel == 0:

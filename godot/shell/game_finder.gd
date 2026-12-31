@@ -90,6 +90,7 @@ func identify(folder: String, listing: Dictionary = {}, read: Callable = Callabl
 	var claimed: Dictionary = {}     # game id -> true once named
 	var hashes: Dictionary = {}      # UPPER name -> sha256 (computed once)
 	var sizes: Dictionary = {}
+	var closest: Dictionary = {}     # id -> {score, differ} for incomplete sets
 	for s: Dictionary in KnownFiles.SETS:
 		var differ: PackedStringArray = PackedStringArray()
 		var present: int = 0
@@ -105,8 +106,12 @@ func identify(folder: String, listing: Dictionary = {}, read: Callable = Callabl
 			var want: Array = s.files[name]
 			if sizes[name] != want[0] or hashes[name] != want[1]:
 				differ.append(name + " differs")
-		if present == 0:
-			continue
+		# A partially installed v1.93 Dreams should report its .MAP, .AUD etc.,
+		# not the missing .KDR files from the first release in the table.
+		# Exact files outrank names. The score never grants a playable result.
+		var score: int = (s.files.size() - differ.size()) * 100 + present
+		if not closest.has(s.id) or score > int(closest[s.id].score):
+			closest[s.id] = {"score": score, "differ": differ}
 		if differ.is_empty():
 			found.append(_result(s.id, s.title, s.version, STATUS_OK, folder, "%s %s" % [s.title, s.version], listing.get(s.exe, s.exe)))
 			claimed[s.id] = true
@@ -133,7 +138,9 @@ func identify(folder: String, listing: Dictionary = {}, read: Callable = Callabl
 				for name: String in listing:
 					if name.begins_with("KEEN" + n) and name.ends_with(".EXE"):
 						looks = true
-						if name == "KEEN%sC.EXE" % n and s.engine == "galaxy":
+						# KEEN6C.EXE is the supported v1.0 EGA executable.
+						# A missing data file doesn't make it a CGA release.
+						if name == "KEEN%sC.EXE" % n and s.engine == "galaxy" and name != s.exe:
 							cga = true
 					if name.ends_with("." + ext):
 						looks = true
@@ -147,12 +154,7 @@ func identify(folder: String, listing: Dictionary = {}, read: Callable = Callabl
 						cga = true
 		if not looks:
 			continue
-		var differ: PackedStringArray = PackedStringArray()
-		for name: String in s.files:
-			if not listing.has(name):
-				differ.append(name + " missing")
-			elif hashes.has(name) and (sizes[name] != s.files[name][0] or hashes[name] != s.files[name][1]):
-				differ.append(name + " differs")
+		var differ: PackedStringArray = closest[s.id].differ
 		var what: String = "the CGA release" if cga else "a release this program does not know"
 		found.append(_result(s.id, s.title, "", STATUS_UNRECOGNISED, folder,
 			"%s: %s (%s). %s" % [s.title, what, ", ".join(differ.slice(0, 4)), KnownFiles.REMEDY[s.id]], ""))
@@ -269,7 +271,8 @@ func scan_all(extra_folders: PackedStringArray = PackedStringArray()) -> Array:
 	var seen: Dictionary = {}
 	var out: Array = []
 	for r: Dictionary in found:
-		var key: String = r.id + "|" + r.folder.to_lower()
+		var path: String = str(r.folder).simplify_path()
+		var key: String = r.id + "|" + (path.to_lower() if OS.get_name() == "Windows" else path)
 		if not seen.has(key):
 			seen[key] = true
 			out.append(r)

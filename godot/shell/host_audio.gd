@@ -11,10 +11,8 @@ extends RefCounted
 ## hear the game.
 ## AUDIO-06: music and effects have their own volume (the settings' 0-100,
 ## here 0-1). The speaker is effects. On the AdLib, id's sound effects play
-## on channel 0 and the music on the others, so when the two volumes differ
-## the writes are split by channel between two chips (the registers every
-## channel shares go to both) and each chip is scaled by its own volume;
-## when they are equal one chip is scaled by both.
+## on channel 0 and the music on the others. The native block mixer scales
+## them independently without restarting a voice when its volume changes.
 
 const RATE: int = 49716
 const PIT_HZ: float = 1193182.0
@@ -30,7 +28,11 @@ var speaker_volume: float = 0.2
 var writes_applied: int = 0
 var music_volume: float = 1.0
 var effects_volume: float = 1.0
-var opl_fx: Object = null      # the effects' chip, only while the volumes differ
+var opl_fx: Object = null    # older, sample-only builds of the extension
+var block_mixer: bool = false
+var _commands := PackedByteArray()
+var _frame: int = -1
+var _sfx_advance: float = 0.0
 ## AUDIO-06: Keen 4-6's AdLib effects under Keen 1-3 ([seconds, register, value], in time order): a track of
 ## their own, since an effect is written ahead and a new one cuts the rest of the one sounding.
 var sfx: Array = []
@@ -48,14 +50,23 @@ var _mus_queue: Array = []
 func _init() -> void:
 	if ClassDB.class_exists("D2Opl"):
 		opl = ClassDB.instantiate("D2Opl")
+		block_mixer = opl.has_method("render_block") and not OS.has_feature("double")
 
 
 ## The volumes (0-1), set before the first event.
 func configure(music: float, effects: float) -> void:
 	music_volume = clampf(music, 0.0, 1.0)
 	effects_volume = clampf(effects, 0.0, 1.0)
-	if music_volume != effects_volume and opl != null and opl_fx == null:
+	if not block_mixer and music_volume != effects_volume and opl != null and opl_fx == null:
 		opl_fx = ClassDB.instantiate("D2Opl")
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		if is_instance_valid(opl):
+			opl.free()
+		if is_instance_valid(opl_fx):
+			opl_fx.free()
 
 
 func close() -> void:
@@ -86,7 +97,12 @@ static func is_shared_register(reg: int) -> bool:
 func _opl_write(reg: int, value: int) -> void:
 	if opl == null:
 		return
-	if opl_fx == null:
+	if _frame >= 0 and block_mixer:
+		_commands.append(_frame & 255)
+		_commands.append(_frame >> 8)
+		_commands.append(reg)
+		_commands.append(value)
+	elif opl_fx == null:
 		opl.write(reg, value)
 	elif is_shared_register(reg):
 		opl.write(reg, value)
@@ -101,16 +117,32 @@ func push_opl(at: float, reg: int, value: int) -> void:
 	events.append([at, 0, reg, value])
 
 
-## AUDIO-06: an effect from `at` (GalaxySounds.writes): what is left of the one before it is dropped.
+## Keep complete effects on the audio thread. An interruption replaces a phrase at the
+## exact time it reaches the mixer, never when the game happens to queue the next one.
 func play_sfx(at: float, writes: Array) -> void:
-	var keep: Array = sfx.slice(_sfx_next).filter(func(e: Array) -> bool: return float(e[0]) < at)
 	if not _sfx_ready:
-		# the chip as id_sd.c sets it up: the waveforms enabled, no rhythm
-		keep.append([at, 0x01, 0x20])
-		keep.append([at, 0xBD, 0])
+		push_opl(at, 0x01, 0x20)
+		push_opl(at, 0xBD, 0)
 		_sfx_ready = true
-	sfx = keep + writes
-	_sfx_next = 0
+	events.append([at, 2, writes])
+
+
+## Galaxy and Dreams have already sent the instrument. The first timer interrupt
+## supplies the exact start and PIT interval. Their final tick also releases the key.
+func play_notes(at: float, chunk: PackedByteArray, period: float) -> void:
+	if chunk.size() <= 23 or period <= 0:
+		return
+	var block: int = ((chunk[22] & 7) << 2) | 0x20
+	var n: int = mini(chunk.decode_u32(0), chunk.size() - 23)
+	var writes: Array = []
+	for i: int in range(n):
+		var when: float = at + i * period
+		if chunk[23 + i] != 0:
+			writes.append([when, 0xA0, chunk[23 + i]])
+			writes.append([when, 0xB0, block])
+		if chunk[23 + i] == 0 or i == n - 1:
+			writes.append([when, 0xB0, 0])
+	events.append([at, 2, writes])
 
 
 ## AUDIO-06: a track from `at` (an empty chunk stops the music).
@@ -133,15 +165,18 @@ func _apply_music(to: float) -> void:
 			_sfx_ready = true
 	if _mus_end <= 6:
 		return
-	var guard: int = 0
-	while _mus_due <= to and guard < 100000:
-		guard += 1
+	var immediate: int = 0
+	while _mus_due <= to:
 		if _mus_pos + 4 > _mus_end:
-			_mus_pos = 2    # round again, as Galaxy's
+			_mus_pos = 2
 		var delay: int = _mus.decode_u16(_mus_pos + 2)
 		_opl_write(_mus[_mus_pos], _mus[_mus_pos + 1])
 		_mus_pos += 4
 		_mus_due += float(delay) / GalaxySounds.MUSIC_RATE
+		immediate = immediate + 1 if delay == 0 else 0
+		if immediate >= (_mus_end - 2) / 4:
+			_mus_end = 0    # corrupt track with no delay anywhere
+			break
 
 
 func _apply_sfx(to: float) -> void:
@@ -156,54 +191,86 @@ func push_speaker(at: float, count: int) -> void:
 	events.append([at, 1, count, 0])
 
 
-## Moves the audio clock to `to` without sound, applying what fell due (the
-## registers keep their state; a speaker tone is left as it stands).
-func skip_to(to: float) -> void:
-	while _next < events.size() and float(events[_next][0]) <= to:
+func _due(at: float) -> void:
+	while _next < events.size() and float(events[_next][0]) <= at:
 		var e: Array = events[_next]
 		_next += 1
-		if e[1] == 0:
-			_opl_write(e[2], e[3])
-			writes_applied += 1
-		else:
-			_spk_freq = PIT_HZ / float(e[2]) if e[2] > 0 else 0.0
-	_apply_sfx(to)
-	_apply_music(to)
-	t = maxf(t, to)
-
-
-## n stereo frames from the audio clock on. hold: the chips and the speaker sound on as they stand, no
-## event applied and the clock not moved (the host fills a wait for the machine with it).
-func render(n: int, hold: bool = false) -> PackedVector2Array:
-	var out: PackedVector2Array = PackedVector2Array()
-	out.resize(n)
-	var dt: float = 1.0 / RATE
-	for i: int in range(n):
-		while not hold and _next < events.size() and float(events[_next][0]) <= t:
-			var e: Array = events[_next]
-			_next += 1
-			if e[1] == 0:
+		match e[1]:
+			0:
+				if e[2] == 0xB0:    # explicit stop, new instrument, or chip reset
+					sfx = []
+					_sfx_next = 0
 				_opl_write(e[2], e[3])
 				writes_applied += 1
-			else:
+			1:
 				_spk_freq = PIT_HZ / float(e[2]) if e[2] > 0 else 0.0
-		if not hold and _sfx_next < sfx.size():
-			_apply_sfx(t)
-		if not hold and (_mus_end > 6 or not _mus_queue.is_empty()):
-			_apply_music(t)
-		var s: float = 0.0
-		if opl != null:
-			if opl_fx == null:
-				s = float(opl.sample()) / 32768.0 * opl_volume * music_volume
-			else:
-				s = (float(opl.sample()) * music_volume + float(opl_fx.sample()) * effects_volume) / 32768.0 * opl_volume
-		if _spk_freq > 0.0:
-			_spk_phase = fmod(_spk_phase + _spk_freq * dt, 1.0)
-			var v: float = speaker_volume * effects_volume
-			s += v if _spk_phase < 0.5 else -v
-		out[i] = Vector2(s, s)
+			2:
+				sfx = e[2]
+				_sfx_next = 0
+				_sfx_advance = 0.0
+	if _mus_end > 6 or not _mus_queue.is_empty():
+		_apply_music(at)
+
+
+func skip_to(to: float) -> void:
+	t = maxf(t, to)
+	_due(t)
+	_apply_sfx(t + _sfx_advance)
+
+
+## A stalled simulation cannot supply new commands. Keep playing an effect whose
+## notes we already have, without advancing the game or consuming future commands.
+func render(n: int, hold: bool = false) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	if n > 65536:
+		while n > 0:
+			out.append_array(render(mini(n, 65536), hold))
+			n -= 65536
+		return out
+	if not block_mixer:
+		out.resize(n)
+	_commands.clear()
+	var speaker: Array = []
+	var i: int = 0
+	while i < n:
+		_frame = i
+		var now: float = t + float(i) / RATE
+		var next: float = t + float(n) / RATE
 		if not hold:
-			t += dt
+			_due(now)
+			if _next < events.size():
+				next = minf(next, events[_next][0])
+			if not _mus_queue.is_empty():
+				next = minf(next, _mus_queue[0][0])
+			if _mus_end > 6:
+				next = minf(next, _mus_due)
+		_apply_sfx(now + _sfx_advance)
+		if _sfx_next < sfx.size():
+			next = minf(next, float(sfx[_sfx_next][0]) - _sfx_advance)
+		var end: int = clampi(ceili((next - t) * RATE), i + 1, n)
+		if _spk_freq > 0.0:
+			speaker.append([i, end, _spk_freq])
+		if not block_mixer and opl != null:
+			for k: int in range(i, end):
+				var s: float = float(opl.sample()) * music_volume
+				if opl_fx != null:
+					s += float(opl_fx.sample()) * effects_volume
+				s *= opl_volume / 32768.0
+				out[k] = Vector2(s, s)
+		i = end
+	_frame = -1
+	if block_mixer and n > 0:
+		out = opl.render_block(_commands, n, roundi(opl_volume * music_volume * 1e6), roundi(opl_volume * effects_volume * 1e6))
+	for span: Array in speaker:
+		var step: float = span[2] / RATE
+		var v: float = speaker_volume * effects_volume
+		for k: int in range(span[0], span[1]):
+			_spk_phase = fmod(_spk_phase + step, 1.0)
+			out[k] += Vector2.ONE * (v if _spk_phase < 0.5 else -v)
+	if hold:
+		_sfx_advance += float(n) / RATE
+	else:
+		t += float(n) / RATE
 	if _next > 4096:
 		events = events.slice(_next)
 		_next = 0

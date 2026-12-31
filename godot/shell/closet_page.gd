@@ -33,26 +33,42 @@ var pixel: int = 1
 var choices: Array[Color] = []    # what ◄ ► step through (after Keen's own)
 
 var title_label: Label
-var wear: CheckButton
+var wear: Button
 var outfit_label: Label
 var outfit_index: int = 0
 var mode_button: Button
-var simple_box: VBoxContainer       # Simple mode's rows (the user, 2026-10-13)
-var advanced_box: VBoxContainer     # Advanced: the outfits and each part's colour
-var simple_swatches: Dictionary = {}    # item -> [ColorRect (the main colour), ColorRect (the stripe), Label]
-var swatches: Dictionary = {}     # part -> ColorRect
-var swatch_names: Dictionary = {} # part -> Label
-var pickers: Dictionary = {}      # part -> ColorPickerButton
-var previews: Array = []          # [TextureRect, [frame imgs], caption]
-var report_label: Label
-var report_text: RichTextLabel
+var simple_box: VBoxContainer
+var advanced_box: VBoxContainer
+var simple_swatches: Dictionary = {}    # item -> [main swatch, stripe swatch, look name]
+var swatch_names: Dictionary = {}
+var pickers: Dictionary = {}
+var previews: Array = []               # [TextureRect, [textures], caption]
+var report_text: Label
 var view_note: Label
 var back_button: Button
 var first_button: Button
-var _frames: Dictionary = {}      # name -> {w, h, pixels, opaque} (the player's own, unchanged)
-var _report: Array = []
+
+var _header: Label
+var _next_game: Button
+var _body: BoxContainer
+var _stage: PanelContainer
+var _sky: Starfield
+var _error: Label
+var _editor: ScrollContainer
+var _controls: VBoxContainer
+var _simple_tab: Button
+var _details: Button
+var _undo: Button
+var _reset: Button
+var _hint: Label
+var _chips: Dictionary = {}
+var _history: Dictionary = {}          # game -> last 32 edits this visit
+var _frames: Dictionary = {}           # only the preview frames, with their part codes and textures
 var _tick: int = 0
 var _timer: Timer
+var _saved: bool = true
+var _mixing: String = ""
+var _before_mix: Dictionary = {}
 
 
 func _init() -> void:
@@ -60,182 +76,223 @@ func _init() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	for i: int in range(16):
 		choices.append(KeenCloset.ega_color(i))
-	# more shades for Enhanced: twelve hues, each light, bright, deep and dark
 	for h: int in range(12):
 		for sv: Array in [[0.45, 1.0], [0.85, 1.0], [0.9, 0.7], [0.9, 0.42]]:
 			choices.append(Color.from_hsv(float(h) / 12.0, sv[0], sv[1]))
 
 
-## The page for `settings`, the games found (id -> result), their titles, starting on `first`.
 func open(s: Settings, found_games: Dictionary, game_titles: Dictionary, first: String, px: int) -> void:
 	settings = s
 	found = found_games
 	titles = game_titles
 	pixel = maxi(px, 1)
 	_build()
+	get_viewport().size_changed.connect(_layout)
+	_layout()
 	_show_game(first if found.has(first) else (found.keys()[0] if not found.is_empty() else ""))
-	first_button.grab_focus()
+	if game == "" or not _body.visible:
+		back_button.grab_focus()
+	elif found.size() == 1:
+		(_stage.find_child("PrevOutfit", true, false) as Button).grab_focus()
+	else:
+		first_button.grab_focus()
 
 
 func _build() -> void:
-	var m: MarginContainer = MarginContainer.new()
-	for side: String in ["left", "right", "top", "bottom"]:
-		m.add_theme_constant_override("margin_" + side, 24)
-	add_child(m)
-	var scroll: ScrollContainer = ScrollContainer.new()
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	scroll.follow_focus = true
-	m.add_child(scroll)
-	var col: VBoxContainer = VBoxContainer.new()
-	col.name = "Column"
-	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	col.add_theme_constant_override("separation", 10)
-	scroll.add_child(col)
-	# the game
-	var top: HBoxContainer = HBoxContainer.new()
-	first_button = _button(top, "PrevGame", "<", func() -> void: _step_game(-1))
-	title_label = Label.new()
-	title_label.name = "Title"
-	title_label.add_theme_color_override("font_color", MegaTheme.ega(14))
-	top.add_child(title_label)
-	_button(top, "NextGame", ">", func() -> void: _step_game(1))
+	var col := VBoxContainer.new()
+	add_child(col)
+	var top := HBoxContainer.new()
 	col.add_child(top)
-	# the preview
-	var row: HBoxContainer = HBoxContainer.new()
-	row.name = "Preview"
-	row.add_theme_constant_override("separation", 24)
-	for i: int in range(3):
-		var box: VBoxContainer = VBoxContainer.new()
-		var tr: TextureRect = TextureRect.new()
-		tr.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-		tr.custom_minimum_size = Vector2(24, 32) * 4 * pixel / 2
-		box.add_child(tr)
-		var cap: Label = Label.new()
-		cap.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		cap.add_theme_color_override("font_color", MegaTheme.ega(7))
-		box.add_child(cap)
-		row.add_child(box)
-		previews.append([tr, [], cap])
-	col.add_child(row)
-	wear = CheckButton.new()
-	wear.name = "Wear"
-	wear.text = "Keen wears it in the game"
-	wear.toggled.connect(func(on: bool) -> void:
-		settings.set_value("closet_on", on, game)
-		settings.save())
-	col.add_child(wear)
-	# Simple or Advanced
-	var mrow: HBoxContainer = HBoxContainer.new()
-	mrow.name = "Mode"
-	var mcap: Label = Label.new()
-	mcap.text = "Mode:"
-	mrow.add_child(mcap)
-	mode_button = _button(mrow, "ModeButton", "", func() -> void:
-		settings.set_value("closet_mode", "advanced" if _simple() else "simple")
-		settings.save()
-		_show_mode())
-	col.add_child(mrow)
-	# Simple: a look per item, its shading kept
-	simple_box = VBoxContainer.new()
-	simple_box.name = "Simple"
-	simple_box.add_theme_constant_override("separation", 10)
-	col.add_child(simple_box)
-	for i: int in range(KeenCloset.SIMPLE_ITEMS.size()):
-		var item: String = KeenCloset.SIMPLE_ITEMS[i]
-		var sr: HBoxContainer = HBoxContainer.new()
-		sr.name = "Item_" + item
-		var sl: Label = Label.new()
-		sl.text = KeenCloset.SIMPLE_LABELS[i]
-		sl.custom_minimum_size.x = 80 * pixel
-		sr.add_child(sl)
-		_button(sr, "Prev", "<", func() -> void: _step_look(item, -1))
-		var main: ColorRect = ColorRect.new()
-		main.custom_minimum_size = Vector2(14, 10) * pixel
-		sr.add_child(main)
-		var stripe: ColorRect = ColorRect.new()
-		stripe.custom_minimum_size = Vector2(5, 10) * pixel
-		# the stripe's swatch on every row (clear but the helmet's), so the rows' arrows line up
-		sr.add_child(stripe)
-		_button(sr, "Next", ">", func() -> void: _step_look(item, 1))
-		var ln: Label = Label.new()
-		ln.custom_minimum_size.x = 90 * pixel
-		sr.add_child(ln)
-		simple_swatches[item] = [main, stripe, ln]
-		simple_box.add_child(sr)
-	advanced_box = VBoxContainer.new()
-	advanced_box.name = "Advanced"
-	advanced_box.add_theme_constant_override("separation", 10)
-	col.add_child(advanced_box)
-	# outfits
-	var orow: HBoxContainer = HBoxContainer.new()
-	orow.name = "Outfits"
-	var cap2: Label = Label.new()
-	cap2.text = "Outfit:"
-	orow.add_child(cap2)
-	_button(orow, "PrevOutfit", "<", func() -> void: _step_outfit(-1))
-	outfit_label = Label.new()
-	outfit_label.custom_minimum_size.x = 120 * pixel
-	outfit_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	orow.add_child(outfit_label)
-	_button(orow, "NextOutfit", ">", func() -> void: _step_outfit(1))
-	_button(orow, "Random", "Random", _random)
-	advanced_box.add_child(orow)
-	# the parts
-	for i: int in range(KeenCloset.REGIONS.size()):
-		var part: String = KeenCloset.REGIONS[i]
-		var pr: HBoxContainer = HBoxContainer.new()
-		pr.name = "Part_" + part
-		var l: Label = Label.new()
-		l.text = KeenCloset.LABELS[i]
-		l.custom_minimum_size.x = 80 * pixel
-		pr.add_child(l)
-		_button(pr, "Prev", "<", func() -> void: _step_color(part, -1))
-		var sw: ColorRect = ColorRect.new()
-		sw.custom_minimum_size = Vector2(14, 10) * pixel
-		pr.add_child(sw)
-		swatches[part] = sw
-		_button(pr, "Next", ">", func() -> void: _step_color(part, 1))
-		var nm: Label = Label.new()
-		nm.custom_minimum_size.x = 70 * pixel
-		pr.add_child(nm)
-		swatch_names[part] = nm
-		var pick: ColorPickerButton = ColorPickerButton.new()
-		pick.name = "Any"
-		pick.text = "Any colour"
-		pick.edit_alpha = false
-		pick.color_changed.connect(func(c: Color) -> void: _set_color(part, "#" + c.to_html(false)))
-		pr.add_child(pick)
-		pickers[part] = pick
-		_button(pr, "Own", "Keen's own", func() -> void: _set_color(part, ""))
-		advanced_box.add_child(pr)
-	view_note = Label.new()
-	view_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	view_note.add_theme_color_override("font_color", MegaTheme.ega(11))
-	col.add_child(view_note)
-	var rrow: HBoxContainer = HBoxContainer.new()
-	report_label = Label.new()
-	report_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	report_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	rrow.add_child(report_label)
-	_button(rrow, "ListFrames", "List them", func() -> void: report_text.visible = not report_text.visible)
-	col.add_child(rrow)
-	report_text = RichTextLabel.new()
-	report_text.name = "Report"
-	report_text.fit_content = true
-	report_text.visible = false
-	col.add_child(report_text)
-	back_button = _button(col, "Back", "Back", func() -> void: closed.emit())
+	_header = _label(top, "Keen's Closet", 14)
+	_header.size_flags_horizontal = SIZE_EXPAND_FILL
+	first_button = _button(top, "PrevGame", "<", _step_game.bind(-1))
+	title_label = _label(top, "", 15)
+	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title_label.size_flags_horizontal = SIZE_EXPAND_FILL
+	_next_game = _button(top, "NextGame", ">", _step_game.bind(1))
+	first_button.visible = found.size() > 1
+	_next_game.visible = found.size() > 1
+	back_button = _button(top, "Back", "Back", func() -> void: closed.emit())
+
+	_error = _label(col, "", 14)
+	_error.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_error.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_error.size_flags_vertical = SIZE_EXPAND_FILL
+	_body = BoxContainer.new()
+	_body.size_flags_vertical = SIZE_EXPAND_FILL
+	col.add_child(_body)
+	_build_stage()
+	_build_editor()
+	var foot := HBoxContainer.new()
+	col.add_child(foot)
+	_hint = _label(foot, "", 7)
+	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_hint.size_flags_horizontal = SIZE_EXPAND_FILL
+	_details = _button(foot, "ListFrames", "Frames", _toggle_report)
 	_timer = Timer.new()
 	_timer.wait_time = 0.15
 	_timer.timeout.connect(_animate)
 	add_child(_timer)
-	_timer.start()
+
+
+## Keep the preview and outfit controls in view while the colour list scrolls.
+func _build_stage() -> void:
+	_stage = PanelContainer.new()
+	_stage.size_flags_horizontal = SIZE_EXPAND_FILL
+	_body.add_child(_stage)
+	_sky = Starfield.new()
+	_stage.add_child(_sky)
+	var col := VBoxContainer.new()
+	_stage.add_child(col)
+	var outfits := HBoxContainer.new()
+	col.add_child(outfits)
+	_button(outfits, "PrevOutfit", "<", _step_outfit.bind(-1))
+	outfit_label = _label(outfits, "", 14)
+	outfit_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	outfit_label.size_flags_horizontal = SIZE_EXPAND_FILL
+	_button(outfits, "NextOutfit", ">", _step_outfit.bind(1))
+	var row := HBoxContainer.new()
+	row.name = "Preview"
+	row.size_flags_vertical = SIZE_EXPAND_FILL
+	col.add_child(row)
+	for i: int in range(3):
+		var box := VBoxContainer.new()
+		box.size_flags_horizontal = SIZE_EXPAND_FILL
+		row.add_child(box)
+		var tr := TextureRect.new()
+		tr.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		tr.size_flags_vertical = SIZE_EXPAND_FILL
+		box.add_child(tr)
+		var cap := _label(box, "", 11)
+		cap.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		previews.append([tr, [], cap])
+	var actions := HBoxContainer.new()
+	col.add_child(actions)
+	var shuffle := _button(actions, "Random", "Shuffle", _random)
+	_undo = _button(actions, "Undo", "Undo", _undo_edit)
+	_reset = _button(actions, "Reset", "Reset", _set_colors.bind({}))
+	for b: Button in [shuffle, _undo, _reset]:
+		b.size_flags_horizontal = SIZE_EXPAND_FILL
+	wear = _button(col, "Wear", "", _toggle_wear)
+	view_note = _label(col, "", 7)
+	view_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+
+
+func _build_editor() -> void:
+	_editor = ScrollContainer.new()
+	_editor.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_editor.follow_focus = true
+	_editor.size_flags_horizontal = SIZE_EXPAND_FILL
+	_editor.size_flags_vertical = SIZE_EXPAND_FILL
+	_editor.size_flags_stretch_ratio = 1.35
+	_body.add_child(_editor)
+	var page := VBoxContainer.new()
+	page.size_flags_horizontal = SIZE_EXPAND_FILL
+	page.size_flags_vertical = SIZE_EXPAND_FILL
+	_editor.add_child(page)
+	report_text = _label(page, "", 7)
+	report_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	report_text.visible = false
+	_controls = VBoxContainer.new()
+	_controls.size_flags_vertical = SIZE_EXPAND_FILL
+	page.add_child(_controls)
+	var tabs := HBoxContainer.new()
+	_controls.add_child(tabs)
+	_simple_tab = _button(tabs, "SimpleMode", "Simple", _change_mode.bind("simple"))
+	mode_button = _button(tabs, "ModeButton", "Advanced", _change_mode.bind("advanced"))
+	for b: Button in [_simple_tab, mode_button]:
+		b.size_flags_horizontal = SIZE_EXPAND_FILL
+	simple_box = VBoxContainer.new()
+	simple_box.name = "Simple"
+	simple_box.add_theme_constant_override("separation", 2)
+	simple_box.size_flags_vertical = SIZE_EXPAND_FILL
+	_controls.add_child(simple_box)
+	for item: String in KeenCloset.SIMPLE_ITEMS:
+		_build_item(item)
+	advanced_box = VBoxContainer.new()
+	advanced_box.name = "Advanced"
+	advanced_box.size_flags_vertical = SIZE_EXPAND_FILL
+	_controls.add_child(advanced_box)
+	for part: String in KeenCloset.REGIONS:
+		_build_part(part)
+	var tip := _label(advanced_box, "Pick a swatch to mix a colour. Own restores one part.", 11)
+	tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+
+
+## Each palette is a direct shortcut for touch and mouse. On the pad, the two arrows
+## offer all the same choices without eight extra stops on the way to the next item.
+func _build_item(item: String) -> void:
+	var box := VBoxContainer.new()
+	box.size_flags_vertical = SIZE_EXPAND_FILL
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.add_theme_constant_override("separation", 2)
+	simple_box.add_child(box)
+	var row := HBoxContainer.new()
+	row.name = "Item_" + item
+	box.add_child(row)
+	var title := _label(row, item.capitalize(), 15)
+	title.size_flags_horizontal = SIZE_EXPAND_FILL
+	var prev := _button(row, "Prev", "<", _step_look.bind(item, -1))
+	var main := ColorRect.new()
+	row.add_child(main)
+	var stripe := ColorRect.new()
+	row.add_child(stripe)
+	var look_name := _label(row, "", 11)
+	look_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	look_name.size_flags_horizontal = SIZE_EXPAND_FILL
+	simple_swatches[item] = [main, stripe, look_name]
+	var next := _button(row, "Next", ">", _step_look.bind(item, 1))
+	for b: Button in [prev, next]:
+		b.gui_input.connect(_item_input.bind(item))
+	var palette := HBoxContainer.new()
+	box.add_child(palette)
+	_chips[item] = []
+	var looks: Array = KeenCloset.SIMPLE_LOOKS[item]
+	var group := ButtonGroup.new()
+	for i: int in range(-1, looks.size()):
+		var b := _button(palette, "Look%d" % (i + 1), "Own" if i < 0 else "", _choose_look.bind(item, i))
+		b.toggle_mode = true
+		b.button_group = group
+		b.focus_mode = FOCUS_NONE
+		b.size_flags_horizontal = SIZE_EXPAND_FILL
+		b.tooltip_text = "Keen's own" if i < 0 else String(looks[i][0])
+		var html: String = "#14142c" if i < 0 else looks[i][1][item]
+		b.add_theme_stylebox_override("normal", _chip_style(html))
+		b.add_theme_stylebox_override("hover", _chip_style(html, 15))
+		b.add_theme_stylebox_override("pressed", _chip_style(html, 14))
+		b.add_theme_stylebox_override("hover_pressed", _chip_style(html, 14))
+		_chips[item].append(b)
+
+
+func _build_part(part: String) -> void:
+	var row := HBoxContainer.new()
+	row.name = "Part_" + part
+	row.size_flags_vertical = SIZE_EXPAND_FILL
+	advanced_box.add_child(row)
+	var title := _label(row, "Stripe" if part == "trim" else part.capitalize(), 15)
+	title.size_flags_horizontal = SIZE_EXPAND_FILL
+	_button(row, "Prev", "<", _step_color.bind(part, -1))
+	var nm := _label(row, "", 11)
+	nm.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	nm.size_flags_horizontal = SIZE_EXPAND_FILL
+	swatch_names[part] = nm
+	_button(row, "Next", ">", _step_color.bind(part, 1))
+	var pick := ColorPickerButton.new()
+	pick.name = "Any"
+	pick.tooltip_text = "Mix a colour for " + title.text.to_lower()
+	pick.edit_alpha = false
+	pick.pressed.connect(_start_mix.bind(part))
+	pick.color_changed.connect(_mix_color.bind(part))
+	pick.popup_closed.connect(_finish_mix)
+	row.add_child(pick)
+	pickers[part] = pick
+	_button(row, "Own", "Own", _set_color.bind(part, ""))
 
 
 func _button(parent: Control, n: String, text: String, f: Callable) -> Button:
-	var b: Button = Button.new()
+	var b := Button.new()
 	b.name = n
 	b.text = text
 	b.pressed.connect(f)
@@ -243,65 +300,235 @@ func _button(parent: Control, n: String, text: String, f: Callable) -> Button:
 	return b
 
 
+func _label(parent: Control, text: String, index: int) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_color_override("font_color", MegaTheme.ega(index))
+	parent.add_child(l)
+	return l
+
+
+static func _chip_style(html: String, border: int = 8) -> StyleBoxFlat:
+	var st := StyleBoxFlat.new()
+	st.bg_color = Color.html(html)
+	st.border_color = MegaTheme.ega(border)
+	st.set_border_width_all(2)
+	return st
+
+func _layout() -> void:
+	var area: Vector2 = get_viewport_rect().size
+	pixel = MegaTheme.pixel_scale(area)
+	theme = MegaTheme.build(pixel)
+	_sky.pixel = pixel
+	_header.visible = area.x >= 440 * pixel and not found.is_empty()
+	_body.vertical = area.x < 470 * pixel
+	_body.add_theme_constant_override("separation", 6 * pixel)
+	_style_stage()
+	var hit: int = maxi(34 if area.y < 400 else 36, 24 * pixel)
+	for b: Node in find_children("*", "Button", true, false):
+		var button := b as Button
+		if button.get_window() != get_window():
+			continue
+		button.custom_minimum_size = Vector2(hit, hit)
+		if button.focus_mode == FOCUS_NONE:
+			button.custom_minimum_size = Vector2(0, maxi(26, 15 * pixel))
+		if button is ColorPickerButton:
+			button.custom_minimum_size.x = maxi(hit, 34 * pixel)
+	for item: String in simple_swatches:
+		var sw: Array = simple_swatches[item]
+		sw[0].custom_minimum_size = Vector2(14, 10) * pixel
+		sw[1].custom_minimum_size = Vector2(5, 10) * pixel
+		sw[2].custom_minimum_size.x = 62 * pixel
+	for part: String in swatch_names:
+		swatch_names[part].custom_minimum_size.x = 46 * pixel
+	for p: Array in previews:
+		p[0].custom_minimum_size.y = (80 if _body.vertical else 42) * pixel
+	if _mixing != "":
+		_fit_mixer()
+	_hint_text()
+
+
+func _style_stage() -> void:
+	_stage.add_theme_stylebox_override("panel", MegaTheme.bevel(MegaTheme.accent(game), pixel, MegaTheme.SPACE))
+
+
 func _step_game(d: int) -> void:
-	var ids: Array = []
-	for g: String in titles:
-		if found.has(g):
-			ids.append(g)
-	if ids.is_empty():
-		return
-	_show_game(ids[(ids.find(game) + d + ids.size()) % ids.size()])
+	var ids: Array = found.keys()
+	if ids.size() > 1:
+		_show_game(ids[posmod(ids.find(game) + d, ids.size())])
 
 
-## A game's closet: its frames from the player's files, its colours from the settings.
+## Read the player's files and locate each part once. Keep only the frames we animate.
 func _show_game(id: String) -> void:
+	_finish_mix()
 	game = id
-	_frames = {}
-	_report = []
-	if id == "":
-		title_label.text = "Keen's Closet: no game found yet (add your games on the main screen)"
+	_frames.clear()
+	_timer.stop()
+	_style_stage()
+	if report_text.visible:
+		_toggle_report()
+	var d: Object = null
+	if id != "":
+		title_label.text = String(titles.get(id, id))
+		var packs := AssetStage.new()
+		AssetPacks.apply(packs, settings, id)
+		d = AssetPacks.load_data(found[id], packs.filters)
+	else:
+		title_label.text = "Keen's Closet"
+	_error.visible = d == null
+	_body.visible = d != null
+	_details.visible = d != null
+	_hint.visible = d != null
+	if d == null:
+		_error.text = ("Add a game on the main screen to dress Keen." if id == "" else
+				"Can't read this game's pictures. Check its files on the main screen.")
 		return
-	title_label.text = "Keen's Closet: " + String(titles.get(id, id))
-	var d: Object = AssetPacks.load_data(found[id])
 	var fam: String = KeenCloset.family_of(id)
-	if d != null:
-		var st: AssetStage = d.stage
-		for e: Array in AssetPacks.sprites_of(d):
-			var nm: String = st.name_of(int(e[0]))
-			if KeenCloset.is_keen(fam, nm) and not (e[1] as Dictionary).is_empty():
-				_frames[nm] = e[1]
-				var r: Dictionary = KeenCloset.regions(fam, e[1].pixels, e[1].opaque, int(e[1].w), int(e[1].h))
-				if String(r.note) != "":
-					_report.append([nm, r.note])
-	var lines: PackedStringArray = []
-	for e: Array in _report:
-		lines.append("%s: %s" % [e[0], e[1]])
-	report_label.text = "%d frames of Keen; %d the rules could not settle by colour and place (coloured by colour alone; a hand fix comes with the Asset Studio)." % [_frames.size(), _report.size()]
-	report_text.text = "\n".join(lines)
-	wear.set_pressed_no_signal(bool(settings.get_value("closet_on", id)))
-	var classic: bool = String(settings.get_value("view", id)) == "classic"
-	view_note.text = ("Classic shows each colour as the nearest of the 16 EGA colours, as the preview does." if classic
-		else "Enhanced shows any colour as chosen; Classic and the 320x200 picture use the nearest of the 16 EGA colours.")
+	var wanted: Dictionary = {}
 	for i: int in range(3):
-		var spec: Array = PREVIEW[fam][i]
-		previews[i][2].text = spec[0]
+		previews[i][2].text = PREVIEW[fam][i][0]
+		for nm: String in PREVIEW[fam][i][1]:
+			wanted[nm] = true
+	var lines: PackedStringArray = []
+	var count: int = 0
+	var st: AssetStage = d.stage
+	for e: Array in AssetPacks.sprites_of(d):
+		var nm: String = st.name_of(int(e[0]))
+		var f: Dictionary = e[1]
+		if not KeenCloset.is_keen(fam, nm) or f.is_empty():
+			continue
+		count += 1
+		var r := KeenCloset.regions(fam, f.pixels, f.opaque, int(f.w), int(f.h))
+		if String(r.note) != "":
+			lines.append("%s - %s" % [nm, r.note])
+		if wanted.has(nm):
+			f.codes = r.codes
+			var extra := st.extras(int(e[0]))
+			if not _card_view() and extra.has("image"):
+				f.replacement = ImageTexture.create_from_image(extra.image)
+			_frames[nm] = f
+	report_text.text = "%d frames checked. %d with uncertain colours.\n\n%s" % [count, lines.size(), "\n".join(lines)]
+	_update_wear()
+	view_note.text = "16 colours  ·  EGA" if _card_view() else "Full colour  ·  RGB"
 	_show_mode()
+	_refresh()
+	_timer.start()
 
 
-func _colors() -> Dictionary:
-	return settings.get_value("closet", game) if game != "" else {}
+func _card_view() -> bool:
+	return String(settings.get_value("view", game)) == "classic" or (not bool(settings.get_value("native_resolution", game))
+			and not bool(settings.get_value("wide_view", game)))
 
 
-func _set_colors(c: Dictionary) -> void:
-	if game == "":
+func _toggle_report() -> void:
+	report_text.visible = not report_text.visible
+	_controls.visible = not report_text.visible
+	_details.text = "Colours" if report_text.visible else "Frames"
+	_editor.scroll_vertical = 0
+	_hint_text()
+
+
+func _update_wear() -> void:
+	var on: bool = settings.get_value("closet_on", game)
+	wear.text = "Wear in game   ON" if on else "Wear in game   OFF"
+	wear.add_theme_color_override("font_color", MegaTheme.ega(10 if on else 15))
+	_hint_text()
+
+
+func _toggle_wear() -> void:
+	if game != "":
+		settings.set_value("closet_on", not settings.get_value("closet_on", game), game)
+		_save()
+		_update_wear()
+
+
+func _save() -> void:
+	_saved = settings.save()
+	_hint_text()
+
+
+func _hint_text() -> void:
+	if not _saved:
+		_hint.text = "Can't save. Check the settings folder."
+		_hint.add_theme_color_override("font_color", MegaTheme.ega(12))
 		return
+	_hint.add_theme_color_override("font_color", MegaTheme.ega(7))
+	if report_text.visible:
+		_hint.text = "Up / Down scroll   ·   Colours to return"
+		return
+	var on: bool = settings.get_value("closet_on", game)
+	_hint.text = "Saved for this game." if on else "Preview only. Turn on Wear in game to use this outfit."
+	if get_viewport_rect().size.x >= 600 * pixel:
+		if Input.get_connected_joypads().is_empty():
+			_hint.text += "   ·   Ctrl+Z Undo   R Shuffle"
+		else:
+			_hint.text += "   ·   " + ("LB/RB Game   " if found.size() > 1 else "") + "X Shuffle   Y Undo"
+
+
+func _input(event: InputEvent) -> void:
+	if game == "" or not is_visible_in_tree() or not _body.visible or _mixing != "":
+		return
+	if report_text.visible and (event.is_action_pressed("ui_up", true) or event.is_action_pressed("ui_down", true)):
+		_editor.scroll_vertical += 24 * pixel * (1 if event.is_action("ui_down") else -1)
+	elif event is InputEventJoypadButton and event.pressed:
+		match event.button_index:
+			JOY_BUTTON_LEFT_SHOULDER: _step_game(-1)
+			JOY_BUTTON_RIGHT_SHOULDER: _step_game(1)
+			JOY_BUTTON_X: _random()
+			JOY_BUTTON_Y: _undo_edit()
+			_: return
+	elif event is InputEventKey and event.pressed and not event.echo:
+		if event.is_command_or_control_pressed() and event.keycode == KEY_Z:
+			_undo_edit()
+		elif event.keycode == KEY_R and not event.is_command_or_control_pressed() and not event.alt_pressed:
+			_random()
+		else:
+			return
+	else:
+		return
+	get_viewport().set_input_as_handled()
+
+
+func _item_input(event: InputEvent, item: String) -> void:
+	if event is InputEventJoypadMotion:
+		return
+	if event.is_action_pressed("ui_left", true) or event.is_action_pressed("ui_right", true):
+		_step_look(item, 1 if event.is_action("ui_right") else -1)
+		accept_event()
+
+
+## Settings can return a shared (even global) dictionary. Never edit one in place.
+func _colors() -> Dictionary:
+	return settings.get_value("closet", game).duplicate() if game != "" else {}
+
+
+func _remember(c: Dictionary) -> void:
+	if not _history.has(game):
+		_history[game] = []
+	var stack: Array = _history[game]
+	stack.append(c)
+	if stack.size() > 32:
+		stack.pop_front()
+
+
+func _undo_edit() -> void:
+	if not _history.get(game, []).is_empty():
+		_set_colors(_history[game].pop_back(), false)
+
+
+func _set_colors(c: Dictionary, remember: bool = true) -> void:
+	if game == "" or c == _colors():
+		return
+	if remember and _mixing == "":
+		_remember(_colors())
 	settings.set_value("closet", c, game)
-	settings.save()
+	if _mixing == "":
+		_save()
 	_refresh()
 
 
 func _set_color(part: String, html: String) -> void:
-	var c: Dictionary = _colors()
+	var c := _colors()
 	if html == "":
 		c.erase(part)
 	else:
@@ -309,120 +536,169 @@ func _set_color(part: String, html: String) -> void:
 	_set_colors(c)
 
 
+## A drag in the mixer is one edit, with live previews and one disk write.
+func _start_mix(part: String) -> void:
+	_before_mix = _colors()
+	_mixing = part
+	_fit_mixer()
+
+
+## A full-size desktop picker can be taller than a phone in landscape.
+func _fit_mixer() -> void:
+	var button: ColorPickerButton = pickers[_mixing]
+	var picker := button.get_picker()
+	var popup := button.get_popup()
+	var area := Vector2i(get_viewport_rect().size)
+	var h := area.y
+	var s := 1 if h < 540 or area.x < 360 else 2
+	popup.theme = MegaTheme.build(s)
+	popup.theme.set_stylebox("panel", "PopupPanel", MegaTheme.bevel(MegaTheme.ega(11), s, MegaTheme.SPACE))
+	picker.presets_visible = h >= 900
+	picker.sampler_visible = h >= 540
+	picker.color_modes_visible = h >= 460
+	picker.add_theme_constant_override("sv_height", clampi(h - (340 if s == 2 else 255), 90, 256))
+	popup.reset_size()
+	if popup.is_embedded():
+		if not popup.size_changed.is_connected(_place_mixer):
+			popup.size_changed.connect(_place_mixer.bind(popup))
+		_place_mixer(popup)
+
+
+func _place_mixer(popup: PopupPanel) -> void:
+	var area := Vector2i(get_viewport_rect().size)
+	popup.position = (area - popup.size - Vector2i(6, 6)).max(Vector2i.ZERO)
+
+
+func _mix_color(c: Color, part: String) -> void:
+	_set_color(part, "#" + c.to_html(false))
+
+
+func _finish_mix() -> void:
+	if _mixing == "":
+		return
+	_mixing = ""
+	if _before_mix != _colors():
+		_remember(_before_mix)
+		_save()
+		_refresh()
+
+
+func _exit_tree() -> void:
+	if _mixing != "" and _before_mix != _colors():
+		settings.save()
+
+
 func _step_color(part: String, d: int) -> void:
-	var c: Dictionary = _colors()
-	var classic: bool = String(settings.get_value("view", game)) == "classic"
-	var n: int = 16 if classic else choices.size()
-	var at: int = -1    # Keen's own
+	var c := _colors()
+	var n: int = 16 if _card_view() else choices.size()
+	var at: int = -1
 	if c.has(part):
 		var now: Color = Color.html(c[part])
 		for i: int in range(n):
 			if choices[i].to_html(false) == now.to_html(false):
 				at = i
-	at += d
-	if at >= n:
-		at = -1
-	elif at < -1:
-		at = n - 1
+				break
+	at = posmod(at + 1 + d, n + 1) - 1
 	_set_color(part, "" if at < 0 else "#" + choices[at].to_html(false))
 
 
-func _simple() -> bool:
-	return String(settings.get_value("closet_mode")) != "advanced"
+func _change_mode(mode: String) -> void:
+	if settings.get_value("closet_mode") != mode:
+		settings.set_value("closet_mode", mode)
+		_save()
+		_show_mode()
 
 
-## Simple or Advanced shown, as the setting says (the focus stays on the mode's button).
 func _show_mode() -> void:
-	var simple: bool = _simple()
-	mode_button.text = "Simple (change to Advanced)" if simple else "Advanced (change to Simple)"
+	var simple: bool = settings.get_value("closet_mode") != "advanced"
 	simple_box.visible = simple
 	advanced_box.visible = not simple
-	_refresh()
+	for b: Button in [_simple_tab, mode_button]:
+		var active: bool = (b == _simple_tab) == simple
+		b.add_theme_color_override("font_color", MegaTheme.ega(11 if active else 7))
+		b.text = ("* " if active else "") + ("Simple" if b == _simple_tab else "Advanced")
 
 
-## Simple mode: the item's next or last look (after them, Keen's own).
+func _choose_look(item: String, i: int) -> void:
+	_set_colors(KeenCloset.with_look(item, _colors(), i))
+
+
 func _step_look(item: String, d: int) -> void:
-	var c: Dictionary = _colors()
 	var n: int = (KeenCloset.SIMPLE_LOOKS[item] as Array).size()
-	var at: int = maxi(KeenCloset.simple_look(item, c), -1)    # a colouring of the player's own steps from Keen's own
-	at += d
-	if at >= n:
-		at = -1
-	elif at < -1:
-		at = n - 1
-	_set_colors(KeenCloset.with_look(item, c, at))
+	var at: int = maxi(KeenCloset.simple_look(item, _colors()), -1)
+	_choose_look(item, posmod(at + 1 + d, n + 1) - 1)
 
 
 func _step_outfit(d: int) -> void:
-	outfit_index = (outfit_index + d + KeenCloset.OUTFITS.size()) % KeenCloset.OUTFITS.size()
-	_set_colors((KeenCloset.OUTFITS[outfit_index][1] as Dictionary).duplicate())
+	var at := posmod(maxi(0, outfit_index) + d, KeenCloset.OUTFITS.size())
+	_set_colors(KeenCloset.OUTFITS[at][1].duplicate())
 
 
 func _random() -> void:
-	var rng: RandomNumberGenerator = RandomNumberGenerator.new()
-	rng.randomize()
-	outfit_index = 0
-	_set_colors(KeenCloset.random_outfit(rng))
+	_set_colors(KeenCloset.random_outfit(RandomNumberGenerator.new()))
 
 
-## The swatches, the outfit's name and the preview's frames for the colours now.
 func _refresh() -> void:
-	var c: Dictionary = _colors()
-	outfit_label.text = String(KeenCloset.OUTFITS[outfit_index][0]) if c == KeenCloset.OUTFITS[outfit_index][1] else "Your own"
+	var c := _colors()
+	_undo.disabled = _history.get(game, []).is_empty()
+	_reset.disabled = c.is_empty()
+	outfit_index = -1
+	outfit_label.text = "Custom outfit"
+	for i: int in range(KeenCloset.OUTFITS.size()):
+		if c == KeenCloset.OUTFITS[i][1]:
+			outfit_index = i
+			outfit_label.text = KeenCloset.OUTFITS[i][0]
+			break
 	for item: String in KeenCloset.SIMPLE_ITEMS:
 		var look: int = KeenCloset.simple_look(item, c)
 		var sw: Array = simple_swatches[item]
-		(sw[0] as ColorRect).color = Color.html(c[item]) if c.has(item) else Color(0, 0, 0, 0)
-		(sw[1] as ColorRect).color = Color.html(c["trim"]) if item == "helmet" and c.has("trim") else Color(0, 0, 0, 0)
-		(sw[2] as Label).text = "Keen's own" if look == -1 else ("Your own" if look == -2 else String(KeenCloset.SIMPLE_LOOKS[item][look][0]))
+		sw[0].color = Color.html(c[item]) if c.has(item) else Color.TRANSPARENT
+		sw[1].color = Color.html(c["trim"]) if item == "helmet" and c.has("trim") else Color.TRANSPARENT
+		sw[2].text = "Keen's own" if look == -1 else ("Custom" if look == -2 else String(KeenCloset.SIMPLE_LOOKS[item][look][0]))
+		for i: int in range(_chips[item].size()):
+			var chip: Button = _chips[item][i]
+			chip.set_pressed_no_signal(look == i - 1)
 	for part: String in KeenCloset.REGIONS:
-		var has: bool = c.has(part)
-		(swatches[part] as ColorRect).color = Color.html(c[part]) if has else Color(0, 0, 0, 0)
-		(swatch_names[part] as Label).text = String(c[part]) if has else "Keen's own"
-		(pickers[part] as ColorPickerButton).color = Color.html(c[part]) if has else Color.WHITE
+		swatch_names[part].text = String(c[part]) if c.has(part) else "Default"
+		if _mixing != part:
+			pickers[part].color = Color.html(c[part]) if c.has(part) else Color.WHITE
 	if game == "":
 		return
 	var fam: String = KeenCloset.family_of(game)
-	var classic: bool = String(settings.get_value("view", game)) == "classic"
-	var cl: KeenCloset = KeenCloset.new(game, c)
+	var palette := KeenCloset.new(game, c).preview_palette(_card_view())
 	for i: int in range(3):
 		var frames: Array = []
 		for nm: String in PREVIEW[fam][i][1]:
 			if _frames.has(nm):
-				frames.append(_picture(fam, cl, _frames[nm], classic))
+				frames.append(_picture(_frames[nm], palette))
 		previews[i][1] = frames
-	_animate()
+	_draw_preview()
 
 
-## One frame as the game would show it: the closet's parts in the colours (Classic: the EGA tones; else
-## the colour in the native view's shades), the rest in its EGA colours.
-static func _picture(fam: String, cl: KeenCloset, f: Dictionary, classic: bool) -> ImageTexture:
-	var w: int = int(f.w)
-	var h: int = int(f.h)
-	var codes: PackedByteArray = KeenCloset.regions(fam, f.pixels, f.opaque, w, h).codes
+static func _picture(f: Dictionary, palette: Dictionary) -> ImageTexture:
+	if f.has("replacement"):
+		return f.replacement
+	var w: int = f.w
+	var h: int = f.h
 	var img: Image = Image.create(w, h, false, Image.FORMAT_RGBA8)
 	for k: int in range(w * h):
-		if f.opaque[k] == 0:
-			continue
-		var col: Color = KeenCloset.ega_color(f.pixels[k])
-		var code: int = codes[k]
-		if code != 0:
-			var slot: int = code / 40
-			var part: String = KeenCloset.REGIONS[slot - 1]
-			if cl.colors.has(part):
-				var tone: int = (code - slot * 40) / 8 - 1
-				var s: Color = cl.colors[part]
-				if classic:
-					col = KeenCloset.ega_color(KeenCloset.ega_tone(KeenCloset.nearest_ega(s), tone))
-				else:
-					col = s.lerp(Color.WHITE, 0.4) if tone < 0 else s * ([1.0, 0.62, 0.4][tone])
-					col.a = 1.0
-		img.set_pixel(k % w, k / w, col)
-	return ImageTexture.create_from_image(img)
+		if f.opaque[k] != 0:
+			var code: int = f.codes[k]
+			var c: Color = palette[code] if palette.has(code) else MegaTheme.ega(f.pixels[k])
+			img.set_pixel(k % w, k / w, c)
+	if f.has("texture"):
+		f.texture.update(img)
+	else:
+		f.texture = ImageTexture.create_from_image(img)
+	return f.texture
 
 
 func _animate() -> void:
 	_tick += 1
+	_draw_preview()
+
+
+func _draw_preview() -> void:
 	for p: Array in previews:
 		var frames: Array = p[1]
-		(p[0] as TextureRect).texture = frames[_tick % frames.size()] if not frames.is_empty() else null
+		p[0].texture = frames[_tick % frames.size()] if not frames.is_empty() else null

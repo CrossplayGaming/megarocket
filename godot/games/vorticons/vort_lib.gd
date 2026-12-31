@@ -914,6 +914,14 @@ func DrawPic(xcoord: int, ycoord: int, picnum: int) -> void:
 			_latch(si, (es + di) & 0xFFFF)
 			si += 1
 			di += 1
+	# GAME OVER and the finale's window lights go directly on the displayed page,
+	# after VidRefresh. Its own DrawPic calls already have entries in pics and
+	# run before written_vbl is set. Convert from the screen to the page base.
+	if draw_capture and int(draw_list.get("written_vbl", -1)) >= 0 and es == (int(draw_list.start) & 0xFFF0):
+		var offset: int = es - seg_addr(drawseg, 0)
+		var placed: Array = [xcoord + offset % SCREENWIDTH, ycoord + offset / SCREENWIDTH, picnum]
+		draw_list["pics"] = draw_list.pics + [placed]
+		draw_list["t"] = vm.seconds()
 
 
 ## DrawSprite: xcoord in bytes, ycoord in pixels; the sprite entry (already
@@ -1429,7 +1437,7 @@ func _shell_get(shown: int) -> int:
 
 func LoadCtrls() -> void:
 	var path: String = save_dir.path_join("CTLPANEL." + data.ext)
-	var bytes: PackedByteArray = FileAccess.get_file_as_bytes(path) if save_dir != "" else PackedByteArray()
+	var bytes: PackedByteArray = PlayerFile.read(path) if save_dir != "" else PackedByteArray()
 	if bytes.size() < 44:
 		soundmode = 1
 		playermode[1] = keyboard
@@ -1489,11 +1497,7 @@ func SaveCtrls() -> void:
 		b.append(key[i] & 0xFF)
 	b.append(keyB1 & 0xFF)
 	b.append(keyB2 & 0xFF)
-	DirAccess.make_dir_recursive_absolute(save_dir)
-	var f: FileAccess = FileAccess.open(save_dir.path_join("CTLPANEL." + data.ext), FileAccess.WRITE)
-	if f != null:
-		f.store_buffer(b)
-		f.close()
+	PlayerFile.write(save_dir.path_join("CTLPANEL." + data.ext), b)
 
 
 # ------------------------------------------------------------------ fades

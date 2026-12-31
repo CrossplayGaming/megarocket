@@ -3,7 +3,7 @@ class_name VortDrawLayout
 extends RefCounted
 ## REND-02 (Keen 1-3): where each part of a refresh's draw list goes on a picture of any size. The ops,
 ## in drawing order (the map, the sprites, the tiles placed over them, the pictures):
-##   {kind: "tile" | "mtile" | "sprite" | "pic", id: the tile, sprite or picture number, x, y: its
+##   {kind: "tile" | "mtile" | "sprite" | "pic" | "screen", id: the image number, x, y: its
 ##    top-left on the picture, in that picture's pixels, k: what it is in the list (a map cell "m<x>,<y>",
 ##    a sprite "s<n>"; the same at any size, for the tests)}
 ## With `snap` the positions are the original's at 1x: the map and the tiles scroll by whole pixels and
@@ -20,6 +20,15 @@ const H: int = 200
 
 static func ops(eng: Object, list: Dictionary, scale: Vector2 = Vector2.ONE, snap: bool = true, view_w: int = W) -> Array:
 	var out: Array = []
+	if list.has("screen"):
+		# DrawPicFile replaced the map data itself. The file and any later
+		# DrawPic calls sit at a fixed origin, never scrolled or interpolated.
+		var left: float = (view_w - W) / 2.0
+		out.append({"kind": "screen", "id": 0, "pixels": list.screen, "x": left * scale.x, "y": 0.0})
+		for p: Array in list.pics:
+			out.append({"kind": "pic", "id": int(p[2]), "x": (left + int(p[0]) * 8 - 32) * scale.x, "y": (int(p[1]) - 32) * scale.y})
+		out.append({"kind": "view", "x": -left, "y": 0.0})
+		return out
 	var anim: PackedInt32Array = eng.tile_anim
 	var abase: int = int(list.animtable) * eng.MAXTILES
 	var pg: int = eng.PIXGLOBAL
@@ -198,6 +207,8 @@ static func compose(eng: Object, layout: Array) -> PackedByteArray:
 							continue
 						var k: int = r * w + c
 						out[y * W + x] = pix[k] if mask[k] != 0 else (out[y * W + x] | pix[k])
+			"screen":
+				_rect(out, op.pixels, 0, W, H, px, py)
 			"pic":
 				var pic: Dictionary = data.pics[int(op.id)]
 				_rect(out, pic.pixels, 0, int(pic.w), int(pic.h), px, py)

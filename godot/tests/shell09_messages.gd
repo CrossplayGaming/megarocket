@@ -90,7 +90,10 @@ func _go() -> void:
 	_check("an export with nothing to export", ex.error)
 
 	# the log: shown on the launcher, and written
-	t.ok("the launcher shows the log's path (%s)" % ShellMessages.log_path(), l.log_label != null and l.log_label.visible and l.log_label.text.contains(ShellMessages.log_path()))
+	l.show_howto()
+	var help: RichTextLabel = l.howto.find_child("Text", true, false)
+	t.ok("the launcher help shows a selectable log path", help.is_visible_in_tree() and help.selection_enabled and help.text.contains(ShellMessages.log_path()))
+	l.close_howto()
 	t.ok("file logging is on for every platform", bool(ProjectSettings.get_setting("debug/file_logging/enable_file_logging")) and
 		bool(ProjectSettings.get_setting("debug/file_logging/enable_file_logging.pc")))
 	t.ok("the log file exists", FileAccess.file_exists(ShellMessages.log_path()))

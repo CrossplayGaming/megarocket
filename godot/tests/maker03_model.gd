@@ -95,6 +95,10 @@ func _game(root: String, game: String) -> void:
 	var m2: MakerModel = MakerModel.new()
 	m2.open(game, root.path_join(game), "", false)
 	t.ok("%s: it reads back equal" % game, m2.load_doc(m.path) and m2.level.plane_difference(nl) == "" and m2.doc_name == "Test level")
+	var only_backup: bool = DirAccess.rename_absolute(m.path, m.path + ".BAK") == OK
+	t.ok("%s: an interrupted swap remains visible and loads its last full level" % game,
+		only_backup and MakerLibrary.list(game).size() == 1 and m2.load_doc(m.path) and m2.level.plane_difference(nl) == "")
+	t.ok("%s: a new level never steals a recoverable filename" % game, MakerLibrary.new_path(game) != m.path)
 	var lib: MakerLibrary = MakerLibrary.new()
 	t.ok("%s: renamed" % game, lib.rename(m.path, "Renamed") and MakerLibrary.list(game)[0].name == "Renamed")
 	var copy: String = lib.duplicate_level(m.path)
@@ -106,8 +110,36 @@ func _game(root: String, game: String) -> void:
 	_rules(m, game)
 	_brush(m, game)
 	_share(m, root, game)
+	_safety(m, game)
 	if m.engine == KeenLevel.GALAXY:
 		_links(m, game)
+
+
+func _safety(m: MakerModel, game: String) -> void:
+	m.remix(1)
+	m.cleared_hash = m.fingerprint()
+	var shared: String = m.share_text()
+	t.ok("%s: a cleared remix with no changes reopens from the player's original" % game,
+		m.open_shared(shared) and m.level.plane_difference(m.original(1)) == "")
+	var doc: Dictionary = JSON.parse_string(shared)
+	doc.count = 999999999
+	t.ok("%s: excessive change count rejected before allocation" % game, not m.open_shared(JSON.stringify(doc)))
+	m.new_level("Editing")
+	var before: KeenLevel = m.level
+	t.ok("%s: the virtual object layer cannot create phantom undo steps" % game,
+		not m.paint(MakerObjects.PLANE, 8, 8, 0) and not m.can_undo())
+	m.cleared_hash = m.fingerprint()
+	var whole: Dictionary = JSON.parse_string(m.share_text())
+	for change: Dictionary in [{"width": 1000000}, {"height": "bad"}, {"planes": null}, {"slot": 1000}, {"kind": "bad"}]:
+		var damaged: Dictionary = whole.duplicate()
+		damaged.merge(change, true)
+		t.ok("%s: bad %s refused with the editor unchanged" % [game, change.keys()[0]],
+			not m.open_shared(JSON.stringify(damaged)) and m.error != "" and m.level == before)
+	m.paint(0, 8, 8, (m.level.get_word(0, 8, 8) + 1) % 100)
+	t.ok("%s: edited levels stop showing as cleared in the library" % game,
+		m.save_doc() and not MakerLibrary.list(game)[0].cleared)
+	t.ok("%s: one undo can still restore the clear in the open document" % game, m.undo() and m.is_cleared())
+	MakerLibrary.new().delete(m.path)
 
 
 ## Keen 4-6's links: every switch, gem holder and door of the game's own levels that names a cell in the
@@ -147,6 +179,28 @@ func _links(m: MakerModel, game: String) -> void:
 	var hard: int = (p.VARIANTS[game] as Dictionary).keys()[0]
 	t.ok("%s: a harder difficulty's creature named (%d: %s)" % [game, hard, p.marker_name(hard)], p.marker_name(hard).contains("Hard")
 		and not p.marker_sprite(hard).is_empty())
+	# CK4_ScanInfoLayer uses 42 instead of 1 or 2 in the underwater level.
+	var water: int = -1
+	for entry: Array in m.level_list():
+		var l: KeenLevel = m.original(entry[0])
+		if l.planes[2].has(42) and not l.planes[2].has(1) and not l.planes[2].has(2):
+			water = entry[0]
+			break
+	t.ok("Keen 4 recognizes a swimming start in the original underwater level", water >= 0 and m.remix(water)
+		and m.start_at().x >= 0 and not m.play_request("Swimming").is_empty())
+	if water >= 0:
+		var s: Vector2i = m.start_at()
+		var here: Vector2i = s + Vector2i(1, 0)
+		var moved: KeenLevel = _read_back(m, m.play_request("Swimming", here), water)
+		t.ok("playing from the cursor moves one swimming Keen without changing the original start",
+			moved != null and moved.get_word(2, here.x, here.y) == 42 and moved.get_word(2, s.x, s.y) == 0 and m.start_at() == s)
+	m.new_level("Swimming")
+	m.place_start(10, 10, null, "swim")
+	t.ok("choosing swimming Keen replaces the walking start and costs no creature slot",
+		m.objects() == 0 and m.start_at() == Vector2i(10, 10) and not m.level.planes[2].has(1) and m.level.get_word(2, 10, 10) == 42)
+	m.place_start(11, 10, null, "walk")
+	t.ok("Keen returns to walking, and one undo restores his swimming start",
+		not m.level.planes[2].has(42) and m.level.get_word(2, 11, 10) == 1 and m.undo() and m.level.get_word(2, 10, 10) == 42)
 
 
 ## V15-04's sharing: only a cleared level; a remix as its changes only (no planes, a small file) that

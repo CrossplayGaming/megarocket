@@ -232,7 +232,7 @@ func SaveMenu() -> void:
 					break
 		if c == CHAR_ESCAPE or exited:
 			return
-		if FileAccess.file_exists(_saved_path(c)):
+		if FileAccess.file_exists(PlayerFile.readable(_saved_path(c))):
 			if options != null:
 				# SCR-04: Yes / No, on No; Escape leaves the menu as the original's does, No asks again
 				var k: int = _shell_pick("That game position\nalready exists!\nOverwrite it?:", 20, ["Yes", "No"], "YN", 1)
@@ -260,11 +260,13 @@ func SaveMenu() -> void:
 	gamestate.worldoriginy = worldCamY
 	gamestate.worldx = worldkeenx
 	gamestate.worldy = worldkeeny
-	DirAccess.make_dir_recursive_absolute(save_dir)
-	var f: FileAccess = FileAccess.open(_saved_path(c), FileAccess.WRITE)
-	if f != null:
-		f.store_buffer(gamestate.to_bytes())
-		f.close()
+	if save_dir != "" and not PlayerFile.write(_saved_path(c), gamestate.to_bytes()):
+		ExpWin(28, 3)
+		Print("Could not save the game.\n")
+		Print("Check your storage and\n")
+		Print("try again. Press a key:")
+		Get()
+		return
 	ExpWin(29, 3)
 	Print("You can continue this game\n")
 	Print("from the Main Menu next time\n")
@@ -291,15 +293,14 @@ func RestoreMenu() -> bool:
 					break
 		if c == CHAR_ESCAPE or exited:
 			return false
-		var path: String = _saved_path(c)
+		var path: String = PlayerFile.readable(_saved_path(c))
 		var bytes: PackedByteArray = FileAccess.get_file_as_bytes(path) if FileAccess.file_exists(path) else PackedByteArray()
-		if bytes.is_empty():
+		if not FileAccess.file_exists(path):
 			ExpWin(25, 2)
 			Print("  That game hasn't\n")
 			Print("  been saved yet!:")
 			Get()
-		elif bytes.size() == VortMain.GameState.SIZE:
-			gamestate.from_bytes(bytes)
+		elif gamestate.from_bytes(bytes):
 			restoredGame = true
 			return true
 		else:
@@ -320,7 +321,7 @@ func _shell_slot_pick(question: String, width: int, loading: bool) -> int:
 	var start: int = -1
 	var newest: int = -1
 	for i: int in range(rows.size()):
-		var path: String = _saved_path(49 + i)
+		var path: String = PlayerFile.readable(_saved_path(49 + i))
 		if not FileAccess.file_exists(path):
 			if loading:
 				grey.append(i)
@@ -337,7 +338,7 @@ func _shell_slot_pick(question: String, width: int, loading: bool) -> int:
 func _shell_slot_rows() -> Array:
 	var rows: Array = []
 	for n: int in range(1, 10):
-		var path: String = _saved_path(48 + n)
+		var path: String = PlayerFile.readable(_saved_path(48 + n))
 		var what: String = "Empty"
 		if FileAccess.file_exists(path):
 			var st: VortMain.GameState = VortMain.GameState.new()
@@ -1056,7 +1057,8 @@ var shell_menu_row: int = 0
 ## The Options window's size: every page in one window of this size, so going from page to page
 ## leaves nothing of the last behind.
 const OPTIONS_W: int = 30    # the longest row: a fix's title and its value
-const OPTIONS_H: int = 13    # the Cheats page's rows and Back
+const OPTIONS_H: int = 13
+const CHEATS_H: int = 16    # fourteen rows including Back, a space and the selected cheat's hint
 
 
 ## The Options window (docs/MENUS.md): the shell's rows in an ExpWin with the game's caret cursor.
@@ -1074,17 +1076,19 @@ func OptionsMenu(start: String = "options") -> void:
 		var opt: Array = options.page("options").map(func(r: Dictionary) -> String: return r.key)
 		stack = [["options", maxi(0, opt.find("controls"))], ["controls", 0 if start == "keys" else 1]]
 	var pos: int = 0
-	ExpWin(OPTIONS_W, OPTIONS_H)
+	# Cheats opens directly on the title and from the pause menu in play. Keep the same window
+	# throughout a visit so changing pages never leaves a strip of old lettering behind.
+	var height: int = CHEATS_H if start in ["pause", "cheats"] else OPTIONS_H
+	ExpWin(OPTIONS_W, height)
 	var wx: int = sx
 	var wy: int = sy
 	while not exited:
 		var rows: Array = _options_rows(page_name)
-		_options_draw(rows, wx, wy)
 		pos = clampi(pos, 0, rows.size() - 1)
+		_options_draw(rows, pos, wx, wy, height)
 		var anim: int = 0
 		var act: String = ""
 		_options_release()
-		_options_desc(rows, pos, wx, wy)
 		while not exited:
 			shell_menu_page = page_name    # (HARN-09's probe)
 			shell_menu_row = pos
@@ -1104,7 +1108,7 @@ func OptionsMenu(start: String = "options") -> void:
 			if ctrl.dir == north or ctrl.dir == south:
 				DrawChar(wx + 1, (wy + pos) * 8, _options_blank(rows, pos))
 				pos = (pos + (rows.size() - 1 if ctrl.dir == north else 1)) % rows.size()
-				_options_desc(rows, pos, wx, wy)
+				_options_desc(rows, pos, wx, wy, height)
 				_options_release()
 			elif (ctrl.dir == west or ctrl.dir == east) and row.kind == "value":
 				if str(row.key).begins_with("cheat:"):
@@ -1114,7 +1118,7 @@ func OptionsMenu(start: String = "options") -> void:
 				if act != "":
 					break
 				rows = _options_rows(page_name)
-				_options_draw(rows, wx, wy)
+				_options_draw(rows, pos, wx, wy, height)
 				_options_release()
 			elif c == 13 or c == 32 or ctrl.button1:
 				if not str(row.key).begins_with("cheat:") and not row.get("enabled", true):
@@ -1123,7 +1127,7 @@ func OptionsMenu(start: String = "options") -> void:
 				act = _options_cheat(row) if str(row.key).begins_with("cheat:") else _options_activate(str(row.key))
 				if act == "":
 					rows = _options_rows(page_name)
-					_options_draw(rows, wx, wy)
+					_options_draw(rows, pos, wx, wy, height)
 					_options_release()
 				else:
 					break
@@ -1146,15 +1150,15 @@ func OptionsMenu(start: String = "options") -> void:
 				set(&"forcemenu", true)
 				resetgame = true
 				break
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act == "action:save_game":
 			SaveMenu()
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act == "action:quit":
 			AskQuit()    # the original's (D)os or (T)itle
 			if resetgame or exited:
 				break
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act == "action:exit":
 			if stack.is_empty():
 				break
@@ -1165,7 +1169,7 @@ func OptionsMenu(start: String = "options") -> void:
 			if _shell_pick("Quit game (Y/N)?", 17, ["Yes", "No"], "YN", 1) == 0:    # (SCR-04)
 				Quit("")
 				return
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act == "action:help":
 			# SCR-03: the original's F1 pages from Extras' Help row (a pad has no F1), with the buttons let go
 			# first (the press that chose it would close them), then the game's picture painted again under
@@ -1175,7 +1179,7 @@ func OptionsMenu(start: String = "options") -> void:
 			RF_ForceRefresh()
 			RF_Refresh()
 			RF_Refresh()
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act.begins_with("action:capture:") or act.begins_with("action:clear:"):
 			# CTRL-03: a key or button caught (or the action cleared), said, and back to the list
 			var p: PackedStringArray = act.substr(7).split(":")
@@ -1191,21 +1195,21 @@ func OptionsMenu(start: String = "options") -> void:
 			var back: Array = stack.pop_back()
 			page_name = back[0]
 			pos = back[1]
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act == "action:reset_controls":
 			if _shell_pick("Reset every control (Y/N)?", 28, ["Yes", "No"], "YN", 1) == 0:    # (SCR-04)
 				options.reset_controls()
 				ExpWin(22, 1)
 				Print("The controls are reset")
 				Get()
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 		elif act.begins_with("say:"):
 			# a cheat's word: what a one-shot did, or why a row can't be used now
 			var said: String = act.substr(4)
 			ExpWin(said.length(), 1)
 			Print(said)
 			Get()
-			ExpWin(OPTIONS_W, OPTIONS_H)
+			ExpWin(OPTIONS_W, height)
 	ClearKeys()
 	shell_menu_open = false
 	shell_menu_page = ""
@@ -1252,8 +1256,8 @@ func _options_blank(rows: Array, pos: int) -> int:
 
 ## A page's rows in the window at (wx, wy): the label from the fourth column, a value row's value at
 ## the right edge; the rest of the window blank.
-func _options_draw(rows: Array, wx: int, wy: int) -> void:
-	for i: int in range(OPTIONS_H):
+func _options_draw(rows: Array, pos: int, wx: int, wy: int, height: int) -> void:
+	for i: int in range(height):
 		var line: String = ""
 		if i < rows.size():
 			var r: Dictionary = rows[i]
@@ -1272,15 +1276,19 @@ func _options_draw(rows: Array, wx: int, wy: int) -> void:
 		leftedge = keep
 	sx = wx
 	sy = wy
+	_options_desc(rows, pos, wx, wy, height)
 
 
 ## The selected row's line (a fix says what it changes, MENUS.md) in the window's last rows, word-
 ## wrapped; blank for rows without one. Only pages with such rows use the space.
-func _options_desc(rows: Array, pos: int, wx: int, wy: int) -> void:
-	if not rows.any(func(r: Dictionary) -> bool: return r.has("desc")):
+func _options_desc(rows: Array, pos: int, wx: int, wy: int, height: int) -> void:
+	var available: int = mini(4, height - rows.size())
+	if available <= 0 or not rows.any(func(r: Dictionary) -> bool: return r.has("desc")):
 		return
 	var words: PackedStringArray = str(rows[pos].get("desc", "")).split(" ", false) if pos < rows.size() else PackedStringArray()
-	var lines: Array = ["", "", "", ""]
+	var lines: Array = []
+	lines.resize(available)
+	lines.fill("")
 	var n: int = 0
 	for w: String in words:
 		if lines[n] != "" and (lines[n] as String).length() + 1 + w.length() > OPTIONS_W - 3:
@@ -1292,7 +1300,7 @@ func _options_desc(rows: Array, pos: int, wx: int, wy: int) -> void:
 	leftedge = wx
 	for i: int in range(lines.size()):
 		sx = wx
-		sy = wy + OPTIONS_H - lines.size() + i
+		sy = wy + height - lines.size() + i
 		PrintGrey(("   " + lines[i]).rpad(OPTIONS_W).left(OPTIONS_W))
 	leftedge = keep
 	sx = wx
@@ -1303,9 +1311,9 @@ func _options_desc(rows: Array, pos: int, wx: int, wy: int) -> void:
 ## Off, a one-shot is a plain row; with no game in progress every one is greyed (CHEAT-01).
 func _options_rows(page_name: String) -> Array:
 	if page_name.begins_with("levels:"):
-		return _options_level_rows(int(page_name.substr(7)))
+		return CheatsModel.level_rows(self, int(page_name.substr(7)))
 	if page_name == "codes":
-		return _options_code_rows()
+		return CheatsModel.code_rows("vorticons")
 	if page_name == "pause":
 		# MENU-08: the pause menu; High Scores lives on the title's map, so not here (nor Extras' screens
 		# but Help: _extras_rows)
@@ -1317,20 +1325,9 @@ func _options_rows(page_name: String) -> Array:
 		return pause
 	if page_name == "extras":
 		return _extras_rows(true)
-	if page_name != "cheats":
-		return options.page(page_name)
-	var rows: Array = []
-	for r: Dictionary in CheatsModel.rows(self):
-		if r.kind == "toggle":
-			rows.append({"key": "cheat:" + r.key, "label": r.label, "kind": "value", "value": "On" if r.value else "Off", "enabled": r.enabled})
-		elif r.kind == "once":
-			rows.append({"key": "cheat:" + r.key, "label": r.label, "kind": "action", "enabled": r.enabled})
-		elif r.kind == "pick" and r.key == "level_select":
-			rows.append({"key": "cheat:levels:0", "label": r.label + "...", "kind": "page", "enabled": r.enabled})
-	if not (CheatsModel.CODES.get("vorticons", []) as Array).is_empty():
-		rows.append({"key": "cheat:codes", "label": "Original codes...", "kind": "page"})
-	rows.append({"key": "exit", "label": "Back", "kind": "action"})
-	return rows
+	if page_name == "cheats":
+		return CheatsModel.list_rows(self, "vorticons")
+	return options.page(page_name)
 
 
 ## MENU-08's Extras with Help first (SCR-03: the original's F1 pages, which a pad can't reach by F1). In a
@@ -1350,33 +1347,11 @@ func _options_activate(key: String) -> String:
 	return "action:help" if key == "help" else options.activate(key)
 
 
-## CHEAT-05: the originals' codes, each with what holding it does as the line under it.
-func _options_code_rows() -> Array:
-	var rows: Array = []
-	for c: Array in CheatsModel.CODES.get("vorticons", []):
-		rows.append({"key": "cheat:info", "label": str(c[0]), "kind": "action", "desc": str(c[1])})
-	rows.append({"key": "exit", "label": "Back", "kind": "action"})
-	return rows
-
-
-## Level select's pages (CHEAT-04): ten levels to a page, More levels... for the next, Back.
-func _options_level_rows(first: int) -> Array:
-	var levels: Array = call("shell_levels")
-	var in_game: bool = call("shell_in_game")
-	var rows: Array = []
-	for l: Array in levels.slice(first, first + 10):
-		rows.append({"key": "cheat:warp:%d" % l[0], "label": l[1], "kind": "action", "enabled": in_game})
-	if first + 10 < levels.size():
-		rows.append({"key": "cheat:levels:%d" % (first + 10), "label": "More levels...", "kind": "page"})
-	rows.append({"key": "exit", "label": "Back", "kind": "action"})
-	return rows
-
-
 ## A cheat row chosen (or moved): a toggle flips; a one-shot is applied and says what it did; with no
 ## game in progress nothing happens but a word why. Returns the window's next act ("" to stay).
 func _options_cheat(row: Dictionary) -> String:
 	if not row.get("enabled", true):
-		return "say:Only during a game"
+		return "say:" + str(row.get("why", "Only during a game"))
 	var key: String = str(row.key).substr(6)
 	if key == "codes":
 		return "page:codes"

@@ -690,9 +690,9 @@ func VWL_UpdateScreenBlocks() -> void:
 	var scanEndPtr: int = updateptr + UPDATEWIDE * UPDATEHIGH + 1
 	var iterationsToDo: int = 0xFFFF    # definitely scan the entire thing
 	while true:
-		# scan for a 1 in the update list, meaning a tile needs to be copied from the
-		# master screen to the current screen
-		while iterationsToDo:
+		# RF_Refresh installs a 1 just past the last tile. The v1.93 title panel opens
+		# before that first refresh, so stop at the same boundary even without a marker.
+		while scanPtr < scanEndPtr:
 			iterationsToDo -= 1
 			var v: int = _vw_update_at(scanPtr)
 			scanPtr += 1

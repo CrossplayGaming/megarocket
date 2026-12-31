@@ -244,7 +244,7 @@ static void process_slot(Opl2Chip *chip, Opl2Channel *channel, Opl2Slot *slot, i
 	slot->out = waveform(wf, (uint16_t)(slot->pg_phase_out + modulation), slot->eg_out);
 }
 
-int16_t opl2_sample(Opl2Chip *chip) {
+int32_t opl2_mix(Opl2Chip *chip, int32_t *effect) {
 	int32_t mix = 0;
 
 	for (int c = 0; c < 9; c++) {
@@ -270,6 +270,7 @@ int16_t opl2_sample(Opl2Chip *chip) {
 			process_slot(chip, channel, car, mod->out);
 			mix += car->out;
 		}
+		if (c == 0) *effect = mix;
 	}
 
 	/* Tremolo and vibrato. */
@@ -305,6 +306,12 @@ int16_t opl2_sample(Opl2Chip *chip) {
 	}
 	chip->eg_state ^= 1;
 
+	return mix;
+}
+
+int16_t opl2_sample(Opl2Chip *chip) {
+	int32_t effect;
+	int32_t mix = opl2_mix(chip, &effect);
 	if (mix > 32767) {
 		mix = 32767;
 	} else if (mix < -32768) {

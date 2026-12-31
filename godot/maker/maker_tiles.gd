@@ -18,6 +18,7 @@ func use(parts: MakerParts) -> void:
 	engine = parts.engine
 	count = parts.count
 	_cache = {}
+	_objects = {}
 	_gal = GalImages.new(parts.gal) if parts.gal != null else null
 
 
@@ -75,7 +76,8 @@ func piece_textures(piece: int) -> Array[Texture2D]:
 ## MAKER-04: an object's picture (MakerObjects: its cells' tiles put together; a ground style's, its hill
 ## of pieces), made once per object.
 func object_texture(o: Dictionary) -> Texture2D:
-	var key: int = (str(o.cells) + str(o.get("picture", ""))).hash()
+	# Equal tile numbers on the two layers do not necessarily draw alike.
+	var key: Array = [o.plane, o.size, o.cells, o.get("picture", [])]
 	if _objects.has(key):
 		return _objects[key]
 	var size: Vector2i = o.size

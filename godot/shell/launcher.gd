@@ -21,9 +21,9 @@ const GAMES: Array = [
 	["keen6", "Commander Keen 6", "Aliens Ate My Baby Sitter!"],
 	["kdreams", "Keen Dreams", ""],
 ]
-## A tile's least size in logical pixels (times the pixel scale).
-const TILE_LOGICAL: Vector2 = Vector2(112, 104)
-var TILE_MIN: Vector2 = Vector2(224, 208)
+## A swipe through the carousel must never open the game underneath it.
+var _pressed_tile: String = ""
+var _press_pos: Vector2
 
 ## Folders the player chose (settings' game_folders); scanned with Steam and GOG.
 var extra_folders: PackedStringArray = PackedStringArray()
@@ -46,14 +46,20 @@ var _art_mutex: Mutex = Mutex.new()
 var art_shown: Dictionary = {}
 
 var summary: Label
+var _tools: HFlowContainer
+var _add: Button
+var _top_actions: HBoxContainer
+var _frames: Dictionary = {}
+var _initial_scan: bool = true
+var _launch_errors: Dictionary = {}
+var _art_sources: Dictionary = {}
+var _art_failed: Dictionary = {}
 var grid: GridContainer
 var scroll: ScrollContainer
 var howto_button: Button
 var quit_button: Button
 ## The quit box over the launcher while it asks (the Quit button, Escape).
 var quit_box: Control = null
-## SHELL-09: where the log is, so a report can include it.
-var log_label: Label
 ## J-12's look: the backdrop, the mark, the pixel scale it is all drawn at, and the selected game's
 ## details and the controls on the lines under the tiles.
 var starfield: Starfield = null
@@ -91,7 +97,7 @@ var folder_chooser: FolderChooser = null
 var _chooser_return: Control = null
 ## The finder the scans use (a new one if null); a test gives one whose Steam and GOG readers find nothing.
 var finder: GameFinder = null
-## One sideways row (narrow or portrait windows).
+## One sideways row on displays too short for the grid.
 var carousel: bool = false
 ## id -> the tile's PanelContainer
 var tiles: Dictionary = {}
@@ -137,15 +143,20 @@ func _ready() -> void:
 		margin.add_theme_constant_override("margin_" + side, 16)
 	add_child(margin)
 	var column: VBoxContainer = VBoxContainer.new()
-	column.add_theme_constant_override("separation", 12)
+	column.add_theme_constant_override("separation", 6)
 	margin.add_child(column)
 	brand = BrandHeader.new()
 	brand.name = "Brand"
-	var top: HFlowContainer = HFlowContainer.new()    # wraps on a narrow window
+	var top: HFlowContainer = HFlowContainer.new()
+	top.alignment = FlowContainer.ALIGNMENT_CENTER
+	top.add_theme_constant_override("h_separation", 8)
 	top.add_child(brand)
-	var spacer: Control = Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	top.add_child(spacer)
+	_tools = HFlowContainer.new()
+	_tools.alignment = FlowContainer.ALIGNMENT_CENTER
+	_tools.add_theme_constant_override("h_separation", 8)
+	_top_actions = HBoxContainer.new()
+	_top_actions.add_theme_constant_override("separation", 8)
+	top.add_child(_top_actions)
 	howto_button = Button.new()
 	howto_button.name = "HowTo"
 	howto_button.text = "How to add games"
@@ -154,12 +165,12 @@ func _ready() -> void:
 	add.name = "AddFolder"
 	add.text = "Import games" if OS.has_feature("android") else "Add a folder"
 	add.pressed.connect(_pick_folder)
-	top.add_child(add)
+	_add = add
 	maker_button = Button.new()
 	maker_button.name = "KeenMaker"
 	maker_button.text = "Keen Maker"
 	maker_button.pressed.connect(open_maker)
-	top.add_child(maker_button)
+	_top_actions.add_child(maker_button)
 	# SHELL-10: the games found here, ready for the Android app (not on Android itself)
 	export_button = Button.new()
 	export_button.name = "ExportAndroid"
@@ -167,30 +178,31 @@ func _ready() -> void:
 	export_button.disabled = true
 	export_button.visible = not OS.has_feature("android")
 	export_button.pressed.connect(show_export)
-	top.add_child(export_button)
+	_tools.add_child(add)
+	_tools.add_child(export_button)
 	closet_button = Button.new()
 	closet_button.name = "Closet"
 	closet_button.text = "Keen's Closet"
 	closet_button.pressed.connect(show_closet)
-	top.add_child(closet_button)
+	_top_actions.add_child(closet_button)
 	packs_button = Button.new()
 	packs_button.name = "Packs"
 	packs_button.text = "Asset packs"
 	packs_button.pressed.connect(show_packs)
-	top.add_child(packs_button)
+	_tools.add_child(packs_button)
 	studio_button = Button.new()
 	studio_button.name = "Studio"
 	studio_button.text = "Asset Studio"
 	studio_button.pressed.connect(show_studio)
-	top.add_child(studio_button)
-	top.add_child(howto_button)
+	_tools.add_child(studio_button)
+	_tools.add_child(howto_button)
 	# a way out in fullscreen too (Escape on this screen asks the same); Android leaves by Back
 	quit_button = Button.new()
 	quit_button.name = "Quit"
 	quit_button.text = "Quit"
 	quit_button.visible = not OS.has_feature("android")
 	quit_button.pressed.connect(confirm_quit)
-	top.add_child(quit_button)
+	_top_actions.add_child(quit_button)
 	column.add_child(top)
 	summary = Label.new()
 	summary.name = "Summary"
@@ -209,25 +221,35 @@ func _ready() -> void:
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.add_child(grid)
 	column.add_child(scroll)
+	scroll.resized.connect(_layout)
+	grid.resized.connect(_reveal_focus.call_deferred)
 	details = Label.new()
 	details.name = "Details"
 	details.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	details.custom_minimum_size = Vector2(0, 1)
+	details.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	column.add_child(details)
+	column.add_child(_tools)
 	hints = Label.new()
 	hints.name = "Hints"
-	hints.text = "Move: arrows / stick   Play: Enter / A   Back: Esc / B"
+	hints.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hints.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	hints.add_theme_color_override("font_color", MegaTheme.ega(7))
 	column.add_child(hints)
-	log_label = Label.new()
-	log_label.name = "LogPath"
-	log_label.text = "Log: " + ShellMessages.log_path()
-	log_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	log_label.clip_text = true
-	log_label.add_theme_color_override("font_color", MegaTheme.ega(8))
-	column.add_child(log_label)
+	summary.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	for pair: Array in [[maker_button, "Build a level, then jump in and play it."],
+			[closet_button, "Try on outfits and mix your own colours."],
+			[add, "Choose a folder with your original game files."],
+			[export_button, "Copy your games to a folder or ZIP for your phone."],
+			[packs_button, "Choose which picture packs appear in your games."],
+			[studio_button, "Swap a picture and make your own pack."],
+			[howto_button, "See which files each game needs and where to find them."],
+			[quit_button, "Close Megarocket."]]:
+		var b: Button = pair[0]
+		b.tooltip_text = pair[1]
+		b.focus_entered.connect(_describe_tool.bind(pair[1]))
 	for g: Array in GAMES:
-		var tile: PanelContainer = _make_tile(g[0], g[1], g[2])
+		var tile: PanelContainer = _make_tile(g[0], g[1])
 		tiles[g[0]] = tile
 		grid.add_child(tile)
 	resized.connect(_layout)
@@ -244,6 +266,13 @@ func _ready() -> void:
 func _scan() -> void:
 	var f: GameFinder = finder if finder != null else GameFinder.new()
 	show_results(f.scan_all(scan_roots()))
+	if _initial_scan and _page.visible and not waiting_for_other:
+		_initial_scan = false
+		for g: Array in GAMES:
+			if states[g[0]] == "found":
+				(tiles[g[0]] as Control).grab_focus()
+				return
+		_add.grab_focus()
 
 
 ## The folders scanned besides Steam and GOG: the player's own, the games
@@ -267,10 +296,8 @@ func _apply_pixel_scale() -> void:
 	if s == pixel:
 		return
 	pixel = s
+	_frames.clear()
 	theme = MegaTheme.build(s)
-	TILE_MIN = TILE_LOGICAL * s
-	for id: String in tiles:
-		(tiles[id].get_child(0).get_node("Art") as Control).custom_minimum_size = Vector2(0, 55 * s)
 	if starfield != null:
 		starfield.pixel = s
 	if brand != null:
@@ -290,107 +317,136 @@ func _style_tile(id: String) -> void:
 	var present: bool = states.get(id, "missing") != "missing"
 	var on: bool = tile.has_focus()
 	var frame: Color = MegaTheme.ega(14) if on else (MegaTheme.dark_of(c).lerp(c, 0.5) if present else MegaTheme.ega(8))
-	tile.add_theme_stylebox_override("panel", MegaTheme.bevel(frame, s, Color8(0, 0, 12) if present else MegaTheme.SPACE))
-	tile.get_child(0).modulate = Color.WHITE if on else Color(0.62, 0.62, 0.62)
+	var key: String = frame.to_html() + ("+" if present else "-")
+	if not _frames.has(key):
+		_frames[key] = MegaTheme.bevel(frame, s, Color8(0, 0, 12) if present else MegaTheme.SPACE)
+	tile.add_theme_stylebox_override("panel", _frames[key])
+	tile.get_child(0).modulate = Color.WHITE if on else Color(0.84, 0.84, 0.84)
 	var n: Label = tile.get_child(0).get_node("Name")
 	n.add_theme_color_override("font_color", (MegaTheme.ega(15) if on else c) if present else MegaTheme.ega(7))
-	(tile.get_child(0).get_node("Subtitle") as Label).add_theme_color_override("font_color", MegaTheme.ega(7))
 	var st: Label = tile.get_child(0).get_node("Status")
 	var brief: Label = tile.get_child(0).get_node("Brief")
 	var found: bool = states.get(id, "") == "found"
 	# a found game's status is one short line; a game stopped by an error shows it whole
 	var short: bool = found and st.text.begins_with("Ready")
-	st.visible = short or (found and not short)
+	st.visible = short
 	st.autowrap_mode = TextServer.AUTOWRAP_OFF if short else TextServer.AUTOWRAP_WORD_SMART
 	st.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	st.clip_text = short
 	st.add_theme_color_override("font_color", MegaTheme.ega(10) if short else MegaTheme.ega(12))
-	brief.visible = not found
-	brief.text = "Not found" if states.get(id, "missing") == "missing" else "Can't run this release"
+	brief.visible = not short
+	brief.text = "Add game" if states.get(id, "missing") == "missing" else ("Try again" if found else "Check files")
+	var empty: Label = tile.get_child(0).get_node("EmptyArt")
+	empty.visible = not art_shown.has(id)
+	empty.text = ("Play" if _art_failed.has(id) else "...") if found else ("+" if states.get(id, "missing") == "missing" else "?")
+	empty.add_theme_font_size_override("font_size", MegaTheme.line_size() * 3 * s)
+	empty.add_theme_color_override("font_color", c if on else MegaTheme.ega(8))
 	brief.add_theme_color_override("font_color", MegaTheme.ega(7) if states.get(id, "missing") == "missing" else MegaTheme.ega(14))
 
 
-## The selected game's details under the tiles: its name, then where it was found and which release,
-## or what to do to add it.
+## A single predictable line for a focused tool. Keep the selected episode for
+## the creative pages even when the player navigates from its tile to a button.
+func _describe_tool(description: String) -> void:
+	details.text = description
+	hints.text = _hint("Open")
+
+
+func _hint(action: String) -> String:
+	if OS.has_feature("mobile") and Input.get_connected_joypads().is_empty():
+		return "Swipe to browse   Tap to " + action.to_lower() if carousel else "Tap to " + action.to_lower()
+	if size.x < 560:
+		return "Enter / A  " + action + "    Esc / B  Back"
+	return "Arrows / Stick  Move     Enter / A  " + action + "     Esc / B  Back"
+
+
 func _select(id: String) -> void:
 	selected = id
-	for t: String in tiles:
-		_style_tile(t)
-	if details == null:
-		return
-	var r: Variant = found_results.get(id)
-	var line: String = _title_of(id)
-	if r != null and states.get(id, "") == "found":
-		line += " · " + str(r.version) + " · " + str(r.folder)
+	_style_tile(id)
+	var game: Array = GAMES[tiles[id].get_index()]
+	var title: String = game[1] if game[2] == "" else game[2]
+	var found: bool = states[id] == "found"
+	hints.text = _hint("Play" if found else _add.text)
+	if _launch_errors.has(id):
+		details.text = _launch_errors[id]
+	elif found:
+		details.text = title + "  /  " + str(found_results[id].version)
+	elif states[id] == "unsupported":
+		details.text = _status_label(tiles[id]).text
 	else:
-		line += " · " + _status_label(tiles[id]).text.replace("\n", " ")
-	details.text = line
+		details.text = str(game[1]) + "  -  " + _looks_for(id)
 
 
-## Every game on screen at once where it fits. Wide: the grid whose tiles are largest with all seven
-## on screen (the user, 2026-10-10: the tiles a bit smaller; at 1600x900 the old layout gave two huge
-## tiles in a sideways row), the title art at its 1.6:1 and the three lines under it. Narrow (portrait,
-## or too short for even the smallest grid, as a phone held sideways): one row, scrolling sideways,
-## following the focused tile (J-12's carousel).
+## Use the actual space left by the wrapping controls. Nominal window dimensions
+## cannot tell us how many rows the header or a long message has taken.
 func _layout() -> void:
 	if grid == null:
 		return
 	_apply_pixel_scale()
-	var usable: float = max(size.x - 32.0, TILE_MIN.x)
-	# the rest of the page: the header row and four lines (the count, the details, the controls, the log)
-	var line: float = MegaTheme.line_size() * maxi(pixel, 1)
-	var others: float = (brand.get_combined_minimum_size().y if brand != null else line) + 12.0 + 4.0 * (line + 12.0)
-	var room_h: float = size.y - 32.0 - others - 16.0
-	# a tile's height without its art: the three lines and the frame
-	var text_h: float = 3.0 * (line + pixel) + 14.0 * pixel + 12.0
-	var best_cols: int = 0
-	var best_art: float = 0.0
-	if size.y <= size.x:
-		for cols: int in range(2, GAMES.size() + 1):
-			var rows: int = ceili(GAMES.size() / float(cols))
-			var by_w: float = ((usable - 12.0 * (cols - 1)) / cols - 14.0 * pixel) / 1.6
-			var by_h: float = (room_h - 12.0 * (rows - 1)) / rows - text_h
-			var art: float = minf(by_w, by_h)
-			# (a tile no narrower than its smallest, for the name: the art is centred in it)
-			var w: float = maxf(TILE_MIN.x, art * 1.6 + 14.0 * pixel)
-			if art >= 55.0 * pixel and cols * w + 12.0 * (cols - 1) <= usable and art > best_art + 0.5:
-				best_cols = cols
-				best_art = art
-	carousel = best_cols == 0
+	var s: int = maxi(pixel, 1)
+	var compact: bool = size.x / s < 560 or size.y / s < 320
+	var gap: int = 6 * s
+	_top_actions.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_top_actions.alignment = BoxContainer.ALIGNMENT_CENTER if size.x < 470 * s else BoxContainer.ALIGNMENT_END
+	# A 440 dpi landscape phone is only ~390 logical pixels high.
+	# Enlarge type and targets independently from the border thickness.
+	var large: bool = s == 1 and size.x >= 710 and size.y >= 350
+	var type_scale: int = 2 if large else s
+	var line: int = MegaTheme.line_size() * type_scale
+	var usable: float = maxf(1, size.x - 32)
+	var room: float = scroll.size.y if scroll.size.y > 1 else size.y - 32 - 7 * line
+	howto_button.text = "Help" if compact or large else "How to add games"
+	export_button.text = "Export" if compact or large else "Export for Android"
+	summary.add_theme_font_size_override("font_size", line)
+	details.add_theme_font_size_override("font_size", line)
+	for b: Button in [maker_button, closet_button, _add, packs_button, studio_button, export_button, howto_button, quit_button]:
+		b.custom_minimum_size.y = (42 if large else 34) if s == 1 else 0
+		b.add_theme_font_size_override("font_size", line if not (large and export_button.visible and size.x < 810) else MegaTheme.line_size())
+	grid.add_theme_constant_override("h_separation", gap)
+	grid.add_theme_constant_override("v_separation", gap)
+	var label_h: float = 2 * line + 14 * s + 6
+	var cols: int = 2 if size.y > size.x else 4
+	var rows: int = 8 / cols
+	var w: float = floorf((usable - (cols - 1) * gap) / cols)
+	var h: float = floorf((room - (rows - 1) * gap) / rows)
+	carousel = size.y < 440 or w < 100 * s or h < label_h + 26 * s
+	grid.columns = GAMES.size() if carousel else cols
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if carousel else ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	grid.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if carousel else Control.SIZE_SHRINK_CENTER
+	grid.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	if carousel:
-		grid.columns = GAMES.size()
-		scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-		scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-		grid.size_flags_horizontal = Control.SIZE_FILL
-		# the tiles fill the height left them, the title art taking what the three lines leave
-		var h: float = maxf(TILE_MIN.y, room_h)
-		var art_h: float = maxf(55.0 * pixel, h - text_h)
-		# a phone held upright: one tile nearly the width; a wide window: a third of it, three tiles and
-		# the edge of a fourth in view (the user, 2026-10-10: two huge tiles were too big)
-		var share: float = 0.85 if size.y > size.x else 1.0 / 3.2
-		var w: float = clampf(minf(usable * share, art_h * 1.6 + 14.0 * pixel), TILE_MIN.x, usable)
-		# a tall window (portrait) needs no taller art than the width allows: the tile's height follows
-		art_h = minf(art_h, (w - 14.0 * pixel) / 1.6)
-		h = maxf(TILE_MIN.y, art_h + text_h)
-		for id: String in tiles:
-			(tiles[id] as Control).custom_minimum_size = Vector2(w, h)
-			(tiles[id].get_child(0).get_node("Art") as Control).custom_minimum_size = Vector2(0, art_h)
-	else:
-		grid.columns = best_cols
-		scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-		scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-		# the grid as wide as its tiles, centred (the tiles don't stretch past their art)
-		grid.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-		var art_h: float = floorf(best_art)
-		for id: String in tiles:
-			(tiles[id] as Control).custom_minimum_size = Vector2(floorf(maxf(TILE_MIN.x, art_h * 1.6 + 14.0 * pixel)), art_h + text_h)
-			(tiles[id].get_child(0).get_node("Art") as Control).custom_minimum_size = Vector2(0, art_h)
+		h = maxf(label_h + 8, room - 18)
+		w = floorf(minf(usable * (0.86 if size.y > size.x else 0.32), maxf(112 * s, (h - label_h) * 1.6 + 14 * s)))
+	var art_h: float = maxf(1, floorf(minf(h - label_h, (w - 14 * s) / 1.6)))
+	var tile_h: float = art_h + label_h
+	var focused := get_viewport().gui_get_focus_owner()
+	if focused != null and focused is Button and _page.is_ancestor_of(focused):
+		hints.text = _hint("Open")
+	elif selected != "" and tiles[selected].has_focus():
+		hints.text = _hint("Play" if states[selected] == "found" else _add.text)
+	for id: String in tiles:
+		var box: VBoxContainer = tiles[id].get_child(0)
+		box.add_theme_constant_override("separation", 2)
+		(tiles[id] as Control).custom_minimum_size = Vector2(w, tile_h)
+		box.get_node("Art").custom_minimum_size = Vector2(0, art_h)
+		box.get_node("EmptyArt").custom_minimum_size = Vector2(0, art_h)
+		for part: String in ["Name", "Brief", "Status"]:
+			box.get_node(part).add_theme_font_size_override("font_size", line)
+		var full: String = _title_of(id)
+		box.get_node("Name").text = full.trim_prefix("Commander ") if w - 14 * s < full.length() * (PixelFontData.W + 1) * type_scale else full
 
 
-func _make_tile(id: String, name_text: String, subtitle: String) -> PanelContainer:
+func _reveal_focus() -> void:
+	if is_inside_tree() and _page.visible:
+		var focused := get_viewport().gui_get_focus_owner()
+		if focused != null and grid.is_ancestor_of(focused):
+			scroll.ensure_control_visible(focused)
+
+
+func _make_tile(id: String, name_text: String) -> PanelContainer:
 	var tile: PanelContainer = PanelContainer.new()
 	tile.name = id
-	tile.custom_minimum_size = TILE_MIN
+	tile.mouse_filter = Control.MOUSE_FILTER_PASS
 	tile.focus_mode = Control.FOCUS_ALL
 	tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	tile.gui_input.connect(_tile_input.bind(id))
@@ -400,25 +456,26 @@ func _make_tile(id: String, name_text: String, subtitle: String) -> PanelContain
 	tile.add_child(box)
 	var art: TextureRect = TextureRect.new()
 	art.name = "Art"
-	art.custom_minimum_size = Vector2(0, 110)    # (55 logical pixels: _apply_pixel_scale)
 	art.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	art.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR    # a title screen shrunk to a tile reads better smoothed
 	art.visible = false
+	art.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	box.add_child(art)
+	var empty := Label.new()
+	empty.name = "EmptyArt"
+	empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	empty.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	empty.clip_text = true
+	empty.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	box.add_child(empty)
 	var n: Label = Label.new()
 	n.name = "Name"
 	n.text = name_text
 	n.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	n.clip_text = true
 	box.add_child(n)
-	var s: Label = Label.new()
-	s.name = "Subtitle"
-	s.text = subtitle
-	s.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	s.clip_text = true
-	box.add_child(s)
 	var st: Label = Label.new()
 	st.name = "Status"
 	st.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -431,6 +488,8 @@ func _make_tile(id: String, name_text: String, subtitle: String) -> PanelContain
 	brief.clip_text = true
 	brief.visible = false
 	box.add_child(brief)
+	for label: Label in [n, st, brief]:
+		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	return tile
 
 
@@ -447,6 +506,15 @@ func show_results(results: Array) -> void:
 		var id: String = g[0]
 		var st: Label = _status_label(tiles[id])
 		var r: Variant = best.get(id)
+		var source: String = TitleArt.cache_path(r) if r != null and r.status == GameFinder.STATUS_OK else ""
+		if _art_sources.get(id, "") != source:
+			art_shown.erase(id)
+			_art_failed.erase(id)
+			var art: TextureRect = tiles[id].get_child(0).get_node("Art")
+			art.visible = false
+			art.texture = null
+		_art_sources[id] = source
+		_launch_errors.erase(id)
 		found_results.erase(id)
 		if r != null:
 			found_results[id] = r
@@ -456,14 +524,14 @@ func show_results(results: Array) -> void:
 		elif (r as Dictionary).status == GameFinder.STATUS_OK:
 			states[id] = "found"
 			found += 1
-			st.text = "Ready · %s" % r.version    # the folder is on the details line when selected
+			st.text = "Ready  " + String(r.version).get_slice(" ", 0)
 		else:
 			states[id] = "unsupported"
 			st.text = ShellMessages.not_run(r.version if r.version != "" else r.title, r.message)
 	if make_art:
 		_queue_art()
 	summary.text = "%d of %d games found." % [found, GAMES.size()] if found > 0 else \
-		"No games found yet. Each tile says what Megarocket looks for."
+		"No games yet. " + _add.text + " to start."
 	if settings != null and settings.error != "":
 		summary.text += "\n" + settings.error
 	ShellMessages.note(summary.text)
@@ -471,7 +539,7 @@ func show_results(results: Array) -> void:
 		export_button.disabled = not GameExporter.can_export(found_results.values())
 	for g: Array in GAMES:
 		_style_tile(g[0])
-	if selected != "":
+	if selected != "" and tiles[selected].has_focus():
 		_select(selected)
 
 
@@ -590,6 +658,8 @@ func close_chooser() -> void:
 func add_folder(dir: String) -> bool:
 	var known: Array = settings.get_value("game_folders")
 	if known.has(dir):
+		if scan_on_ready:
+			_scan.call_deferred()
 		return false
 	known.append(dir)
 	settings.set_value("game_folders", known)
@@ -668,6 +738,7 @@ func close_import() -> void:
 	import_page = null
 	_import_label = null
 	_page.visible = true
+	_add.grab_focus()
 	if scan_on_ready:
 		_scan.call_deferred()
 
@@ -809,17 +880,20 @@ static func howto_text() -> String:
 		return "\n".join(PackedStringArray([
 			"Bringing games to the phone",
 			"",
-			"Copy a game's folder to the phone (or a Megarocket export made on a computer: its folder or ZIP), then press Import games and pick that folder. Android asks once to let Megarocket read it.",
-			"Megarocket copies the game's files into its own storage, checks each one, and says what came in. The copies on the phone are only read.",
+			"1. On your PC, choose Export for Android. Copy the exported folder to your phone. You can also copy your original game folders or put an exported ZIP in a folder.",
+			"",
+			"2. Tap Import games. Open the folder you copied, choose Use this folder, then Allow.",
+			"",
+			"3. Check the list, tap Done, then tap a game to play. Your original files stay untouched.",
 			"",
 			"What each game needs",
 			""]) + _remedies())
 	var lines: PackedStringArray = PackedStringArray([
 		"Where Megarocket looks",
 		"",
-		"Steam: the Commander Keen pack (Keen 1 to 5) and Keen Dreams (the Definitive Edition's DOS/EGA folder), in every Steam library on every drive.",
-		"GOG: the Keen games GOG Galaxy has installed.",
-		"A folder you choose with Add a folder, and the folders inside it two levels deep; Megarocket remembers it.",
+		"Megarocket checks your Steam libraries and GOG Galaxy installations automatically. In Steam, it looks for Keen 1 to 5 and the DOS/EGA folder in Keen Dreams Definitive Edition.",
+		"",
+		"Missing a game? Choose Add a folder and select the folder with the original files. Megarocket remembers it and checks up to two folders deep.",
 		"",
 		"Megarocket only reads the games' files. It never changes or adds anything in a game's folder.",
 		"",
@@ -851,7 +925,10 @@ func show_howto() -> void:
 	m.add_child(col)
 	var text: RichTextLabel = RichTextLabel.new()
 	text.name = "Text"
-	text.text = howto_text()
+	text.text = howto_text() + "\n\nLog file\n" + ShellMessages.log_path()
+	text.selection_enabled = true
+	if OS.has_feature("mobile") and pixel == 1:
+		text.add_theme_font_size_override("normal_font_size", 2 * MegaTheme.line_size())
 	text.fit_content = false
 	text.focus_mode = Control.FOCUS_ALL
 	text.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -1165,8 +1242,7 @@ func _art_worker() -> void:
 		if next == null:
 			break
 		var img: Image = TitleArt.make(next)
-		if img != null:
-			_show_art.call_deferred(String(next.id), img)
+		_show_art.call_deferred(String(next.id), img, TitleArt.cache_path(next))
 	_art_done.call_deferred()
 
 
@@ -1182,7 +1258,15 @@ func _art_done() -> void:
 		_art_thread.start(_art_worker)
 
 
-func _show_art(id: String, img: Image) -> void:
+func _show_art(id: String, img: Image, source: String) -> void:
+	if source != _art_sources.get(id):
+		return    # a later scan replaced this folder while its art was being built
+	if img == null:
+		_art_failed[id] = true
+		_style_tile(id)
+		return
+	_art_failed.erase(id)
+	tiles[id].get_child(0).get_node("EmptyArt").visible = false
 	var art: TextureRect = tiles[id].get_child(0).get_node("Art")
 	art.texture = ImageTexture.create_from_image(img)
 	art.visible = true
@@ -1241,13 +1325,26 @@ func close_maker() -> void:
 
 func _tile_input(event: InputEvent, id: String) -> void:
 	var go: bool = false
-	if event is InputEventMouseButton and (event as InputEventMouseButton).pressed and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
-		go = true
+	# Touch also produces mouse events. Use one path for activation, leaving
+	# the entire press and drag to ScrollContainer until release.
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		if event.pressed:
+			_pressed_tile = id
+			_press_pos = event.global_position
+			return
+		go = not event.canceled and _pressed_tile == id and _press_pos.distance_to(event.global_position) <= 10.0 \
+			and (tiles[id] as Control).get_global_rect().has_point(event.global_position)
+		_pressed_tile = ""
+	elif event is InputEventMouseMotion and _pressed_tile != "" and _press_pos.distance_to(event.global_position) > 10.0:
+		_pressed_tile = ""
 	elif event.is_action_pressed("ui_accept"):
-		go = true    # Enter, Space; a controller's A and Start (_input makes them this action)
+		go = true
 	if go:
 		accept_event()
-		launch(id)
+		if states.get(id) != "found":
+			_pick_folder()
+		else:
+			launch(id)
 
 
 ## Plays a found game; the launcher returns when it ends. False (and the
@@ -1263,6 +1360,8 @@ func launch(id: String) -> bool:
 	add_child(host)
 	if not host.start(found_results[id]):
 		_status_label(tiles[id]).text = host.error
+		_launch_errors[id] = host.error
+		_select(id)
 		host.queue_free()
 		host = null
 		return false
@@ -1279,7 +1378,11 @@ func _on_game_finished(message: String, id: String) -> void:
 	_page.visible = true
 	starfield.visible = true
 	if message != "":
-		_status_label(tiles[id]).text = ShellMessages.game_stopped(_title_of(id), message)
+		_launch_errors[id] = ShellMessages.game_stopped(_title_of(id), message)
+		_status_label(tiles[id]).text = _launch_errors[id]
+	else:
+		_launch_errors.erase(id)
+		_status_label(tiles[id]).text = "Ready  " + String(found_results[id].version).get_slice(" ", 0)
 	(tiles[id] as Control).grab_focus()
 
 

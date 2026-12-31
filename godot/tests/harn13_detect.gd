@@ -132,6 +132,27 @@ func _fixtures_and_identification() -> void:
 		r.get("status", "") == GameFinder.STATUS_UNRECOGNISED and r.message.contains("CGA release") and r.message.contains("Megarocket reads"))
 	# Keen 6 v1.0's KEEN6C.EXE is EGA and supported: not taken for CGA.
 	t.ok("Keen 6's KEEN6C.EXE is not mistaken for a CGA release", by_id(found, "keen6").status == GameFinder.STATUS_OK)
+	var missing6: String = tmp.path_join("missing6")
+	copy_game("keen6", missing6, {}, PackedStringArray(["AUDIO.CK6"]))
+	r = by_id(finder.identify(missing6), "keen6")
+	t.ok("an incomplete EGA Keen 6 names the missing file without claiming it is CGA",
+		r.get("status") == GameFinder.STATUS_UNRECOGNISED and r.message.contains("AUDIO.CK6 missing") and not r.message.contains("CGA release"))
+	var missing_dreams: String = tmp.path_join("missing193")
+	copy_game("kdreams193", missing_dreams, {}, PackedStringArray(["KDREAMS.MAP"]))
+	r = by_id(finder.identify(missing_dreams), "kdreams")
+	t.ok("an incomplete v1.93 names its own missing file", r.get("status") == GameFinder.STATUS_UNRECOGNISED
+		and r.message.contains("KDREAMS.MAP missing") and not r.message.contains("AUDIO.KDR missing"))
+	var local: GameFinder = GameFinder.new()
+	local.steam_path_reader = func() -> String: return ""
+	local.gog_games_reader = func() -> Array: return []
+	var versions_dir: String = tmp.path_join("versions")
+	for id: String in ["keen1", "keen2", "keen3", "keen4", "keen5", "keen6", "kdreams", "kdreams193"]:
+		copy_game(id, versions_dir.path_join(id))
+	write_file(versions_dir.path_join("keen6/6KEEN14.EXE"), PackedByteArray([0x4D, 0x5A, 0, 0]))
+	var scanned: Array = local.scan_all(PackedStringArray([versions_dir, versions_dir.path_join(".")]))
+	t.eq("one user folder finds all seven games including both Dreams releases exactly once, without Steam or GOG", ids(scanned),
+		PackedStringArray(["kdreams:ok", "kdreams:ok", "keen1:ok", "keen2:ok", "keen3:ok", "keen4:ok", "keen5:ok", "keen6:ok"]))
+	t.ok("Keen 6 is recognized next to unrelated executables", by_id(scanned, "keen6").get("version") == "v1.0 EGA")
 	# A folder with nothing of Keen in it.
 	var other: String = tmp.path_join("other")
 	write_file(other.path_join("README.TXT"), "hello".to_utf8_buffer())

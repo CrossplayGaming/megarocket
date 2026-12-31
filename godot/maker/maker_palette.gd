@@ -16,11 +16,16 @@ var parts: MakerParts = null
 var category: int = 0
 var index: int = 0
 var zoom: int = 2
+var _last: Dictionary = {}
+var _tap: int = -1
+var _hover: int = -1
 
 
 func _init() -> void:
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	mouse_exited.connect(_set_hover.bind(-1))
 
 
 func _ready() -> void:
@@ -45,6 +50,7 @@ func show_chosen() -> void:
 func setup(t: MakerTiles, p: MakerParts) -> void:
 	tiles = t
 	parts = p
+	_last.clear()
 	category = 0
 	index = 0
 	_resize()
@@ -57,17 +63,17 @@ func current() -> Dictionary:
 
 
 ## The part chosen: [plane, value] (empty without parts).
-func part() -> Array:
+func part(at: int = index) -> Array:
 	var c: Dictionary = current()
 	if c.is_empty() or (c.values as PackedInt32Array).is_empty():
 		return []
-	var v: int = int(c.values[clampi(index, 0, c.values.size() - 1)])
+	var v: int = int(c.values[clampi(at, 0, c.values.size() - 1)])
 	return [MakerObjects.PLANE, -1 - v] if v < 0 else [int(c.plane), v]
 
 
-func part_name() -> String:
+func part_name(at: int = index) -> String:
 	var c: Dictionary = current()
-	var p: Array = part()
+	var p: Array = part(at)
 	if p.is_empty():
 		return ""
 	if int(p[0]) == MakerObjects.PLANE and objects != null and p[1] < objects.objects.size():
@@ -113,21 +119,26 @@ func _row_h() -> float:
 
 
 func _resize() -> void:
+	_hover = -1
+	_tap = -1
 	var c: Dictionary = current()
 	var n: int = (c.get("values", PackedInt32Array()) as PackedInt32Array).size()
 	if _named():
 		custom_minimum_size = Vector2(COLUMNS * _cell(), n * _row_h())
 	else:
 		custom_minimum_size = Vector2(_cols() * _cell(), ceili(float(n) / _cols()) * _cell())
+	# The scroll range is only updated when its container has resized the grid.
+	show_chosen.call_deferred()
 	queue_redraw()
 
 
 ## Shows category `i` (wrapping round), its first part chosen.
-func show_category(i: int) -> void:
+func show_category(i: int, remember: bool = false) -> void:
 	if parts == null or parts.categories.is_empty():
 		return
+	_last[category] = index
 	category = posmod(i, parts.categories.size())
-	index = 0
+	index = int(_last.get(category, 0)) if remember else 0
 	_resize()
 	_emit()
 
@@ -151,6 +162,7 @@ func select_value(plane: int, value: int) -> bool:
 		if int(c.plane) == plane or plane == MakerObjects.PLANE:
 			var at: int = (c.values as PackedInt32Array).find(-1 - value if plane == MakerObjects.PLANE else value)
 			if at >= 0:
+				_last[category] = index
 				category = i
 				index = at
 				_resize()
@@ -185,10 +197,14 @@ func _draw() -> void:
 	var sc: ScrollContainer = get_parent() as ScrollContainer
 	if sc != null:
 		seen = Rect2(Vector2(0, sc.scroll_vertical), sc.size)
-	for i: int in range(values.size()):
+	var cols: int = 1 if _named() else _cols()
+	var h: float = _row_h() if _named() else _cell()
+	var first: int = maxi(0, floori(seen.position.y / h) * cols)
+	var last: int = mini(values.size(), ceili(seen.end.y / h) * cols)
+	for i: int in range(first, last):
 		var r: Rect2 = rect_of(i)
-		if not r.intersects(seen):
-			continue
+		if i == index:
+			draw_rect(r, Color8(38, 38, 75))
 		if _named():
 			var colour: Color = MegaTheme.ega(12) if c.name == MakerParts.ENEMIES else MegaTheme.ega(10)
 			var box: Rect2 = Rect2(r.position + Vector2(2, 2), Vector2(r.size.y - 4, r.size.y - 4))
@@ -218,18 +234,51 @@ func _draw() -> void:
 			if tex != null:
 				draw_texture_rect(tex, r.grow(-2), false)
 		if i == index:
-			draw_rect(r.grow(-1), MegaTheme.ega(15), false, 2.0)
+			draw_rect(r.grow(-1), MegaTheme.ega(14), false, 2.0)
+		elif i == _hover:
+			draw_rect(r.grow(-1), MegaTheme.ega(11), false, 2.0)
+
+
+## Direct hit testing also on the last row, whose trailing cells may be empty.
+func index_at(p: Vector2) -> int:
+	if not Rect2(Vector2.ZERO, size).has_point(p):
+		return -1
+	var i: int = floori(p.y / _row_h())
+	if not _named():
+		var col: int = floori(p.x / _cell())
+		if col >= _cols():
+			return -1
+		i = floori(p.y / _cell()) * _cols() + col
+	return i if i < (current().get("values", PackedInt32Array()) as PackedInt32Array).size() else -1
+
+
+func _set_hover(at: int) -> void:
+	if _hover != at:
+		_hover = at
+		queue_redraw()
+
+
+func _get_tooltip(at_position: Vector2) -> String:
+	var at: int = index_at(at_position)
+	return part_name(at) if at >= 0 else ""
 
 
 func _gui_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and (event as InputEventMouseButton).pressed \
-			and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
-		var p: Vector2 = (event as InputEventMouseButton).position
-		var n: int = (current().get("values", PackedInt32Array()) as PackedInt32Array).size()
-		for i: int in range(n):
-			if rect_of(i).has_point(p):
-				index = i
+	if event is InputEventMouseMotion:
+		_set_hover(index_at(event.position))
+	# A swipe through a long palette is not a selection. Let its container scroll.
+	var b: InputEventMouseButton = event as InputEventMouseButton
+	if b != null and b.button_index == MOUSE_BUTTON_LEFT:
+		if b.pressed:
+			_tap = index_at(b.position)
+		else:
+			if _tap >= 0 and _tap == index_at(b.position):
+				index = _tap
 				queue_redraw()
 				_emit()
-				break
-		accept_event()
+			_tap = -1
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_SCROLL_BEGIN:
+		_tap = -1

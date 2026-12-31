@@ -126,6 +126,7 @@ var game: String = ""
 var family: String = ""
 ## part -> Color (only the parts the player coloured)
 var colors: Dictionary = {}
+var _ega: Dictionary = {}        # nearest card colour once per part, shared by all frames
 var _regions: Dictionary = {}    # key -> {codes, note} (the rule's answer for one frame)
 
 
@@ -135,6 +136,7 @@ func _init(game_id: String, part_colors: Dictionary) -> void:
 	for p: String in part_colors:
 		if REGIONS.has(p) and Color.html_is_valid(String(part_colors[p])):
 			colors[p] = Color.html(String(part_colors[p]))
+			_ega[p] = nearest_ega(colors[p])
 
 
 static func family_of(game_id: String) -> String:
@@ -177,7 +179,7 @@ func filter(stage: AssetStage, key: int, name: String, img: Dictionary) -> Dicti
 		if not colors.has(part):
 			continue
 		var tone: int = (code - slot * 40) / 8 - 1
-		pixels[k] = ega_tone(nearest_ega(colors[part]), tone)
+		pixels[k] = ega_tone(_ega[part], tone)
 		slots[k] = code
 		any = true
 	if not any:
@@ -189,6 +191,24 @@ func filter(stage: AssetStage, key: int, name: String, img: Dictionary) -> Dicti
 	out.pixels = pixels
 	out.slots = slots
 	return out
+
+
+## The preview's colour for each slot and tone, as used on the card or in VortNativeView's shader.
+## Build it once per edit, not once for every pixel of every preview.
+func preview_palette(classic: bool) -> Dictionary:
+	var palette: Dictionary = {}
+	for part: String in colors:
+		var slot: int = REGIONS.find(part) + 1
+		var s: Color = colors[part]
+		for tone: int in [-1, 0, 1, 2]:
+			var c: Color
+			if classic:
+				c = ega_color(ega_tone(_ega[part], tone))
+			else:
+				c = s.lerp(Color.WHITE, 0.4) if tone < 0 else s * [1.0, 0.62, 0.4][tone]
+				c.a = 1.0
+			palette[slot * 40 + (tone + 1) * 8] = c
+	return palette
 
 
 ## The rule's parts for one frame: {codes (a byte a pixel: 0, or slot * 40 + (tone + 1) * 8), note ("" when
@@ -344,5 +364,9 @@ static func from_settings(settings: Settings, game_id: String) -> KeenCloset:
 static func random_outfit(rng: RandomNumberGenerator) -> Dictionary:
 	var out: Dictionary = {}
 	for p: String in REGIONS:
-		out[p] = "#" + ega_color(rng.randi_range(1, 15)).to_html(false)
+		var c: Color = ega_color(rng.randi_range(1, 15))
+		# Keep the stripe readable, even on a very light or very dark helmet.
+		if p == "trim" and absf(c.get_luminance() - Color.html(out.helmet).get_luminance()) < 0.3:
+			c = ega_color(1 if Color.html(out.helmet).get_luminance() > 0.5 else 15)
+		out[p] = "#" + c.to_html(false)
 	return out

@@ -141,6 +141,7 @@ var categories: Array = []
 var tile_categories: Array = []
 ## tile use by plane: plane -> {value: category name}
 var _use: Dictionary = {}
+var _properties: Dictionary = {}
 
 
 ## Reads the game's tile properties (and its graphics' table). "" or the reason it can't.
@@ -149,6 +150,8 @@ func open(id: String, folder: String, version: String = "") -> String:
 	engine = MakerModel.ENGINES.get(id, "")
 	categories = []
 	_use = {}
+	_properties.clear()
+	_linking.clear()
 	match engine:
 		KeenLevel.VORTICONS:
 			vort = VortData.new()
@@ -175,6 +178,14 @@ func open(id: String, folder: String, version: String = "") -> String:
 ## use (Keen 1-3's intile, Keen 4-6's misc & 0x7F, Dreams' intile & 0x7F)}; plane 0 for Keen 1-3, the
 ## foreground (plane 1) for the others.
 func props(tile: int) -> Dictionary:
+	# The tile tables never change while an episode is open. Maker scans the same
+	# floors and walls many times while inferring shapes and building previews.
+	if not _properties.has(tile):
+		_properties[tile] = _read_props(tile)
+	return _properties[tile]
+
+
+func _read_props(tile: int) -> Dictionary:
 	match engine:
 		KeenLevel.VORTICONS:
 			var n: int = vort.tileinfo.size() / 12
@@ -513,10 +524,8 @@ func marker_name(value: int) -> String:
 	var v: Array = VARIANTS.get(game_id, {}).get(value, [])
 	if not v.is_empty():
 		return "%s (%s)" % [marker_name(v[0]), "Normal and Hard" if v[1] == "N" else "Hard only"]
-	for c: Dictionary in categories:
-		if c.plane == marker_plane() and c.names.has(value):
-			return c.names[value]
-	return ""
+	var kind: String = use_of(marker_plane(), value)
+	return INFO_PARTS.get(game_id, {}).get(kind, {}).get(value, "")
 
 
 ## Tiles for a new level, chosen from one of the game's own levels by use: the background most used

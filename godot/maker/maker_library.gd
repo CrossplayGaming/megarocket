@@ -13,6 +13,40 @@ const FORMAT: int = 1
 var error: String = ""
 
 
+## JSON numbers arrive as floats. Don't convert strings, arrays or fractional values into
+## map dimensions, slot numbers, etc.
+static func integer(v: Variant, fallback: int = -1) -> int:
+	if v is int:
+		return v
+	if v is float and is_finite(v) and v == floorf(v) and absf(v) <= 9007199254740991.0:
+		return int(v)
+	return fallback
+
+
+## A plane's byte length is a 16-bit word. Vorticons rounds it up to 16 bytes.
+## Check before allocating or decompressing anything, including levels from other players.
+static func valid_size(engine: String, w: int, h: int) -> bool:
+	var max_cells: int = 32760 if engine == KeenLevel.VORTICONS else 32767
+	return KeenLevel.PLANE_NAMES.has(engine) and w > 0 and w <= max_cells and h > 0 and h <= max_cells and w * h <= max_cells
+
+
+static func decode_planes(level: KeenLevel, planes: Variant) -> bool:
+	if not planes is Array or planes.size() != level.planes.size():
+		return false
+	var bytes: int = level.width * level.height * 2
+	for p: int in range(planes.size()):
+		if not planes[p] is String or planes[p] == "":
+			return false
+		var encoded: PackedByteArray = Marshalls.base64_to_raw(planes[p])
+		if encoded.is_empty():
+			return false
+		var raw: PackedByteArray = encoded.decompress(bytes, FileAccess.COMPRESSION_DEFLATE)
+		if raw.size() != bytes:
+			return false
+		level.planes[p] = LevelCodec.bytes_to_words(raw)
+	return true
+
+
 ## The folder a game's levels live in.
 static func dir_for(game: String) -> String:
 	return Settings.user_dir().path_join("maker").path_join(game)
@@ -35,25 +69,29 @@ static func list(game: String) -> Array:
 	if not DirAccess.dir_exists_absolute(dir):
 		return out
 	for f: String in DirAccess.get_files_at(dir):
+		if f.ends_with("." + EXT + ".BAK"):
+			f = f.trim_suffix(".BAK")
+			if FileAccess.file_exists(dir.path_join(f)):
+				continue
 		if f.get_extension() != EXT:
 			continue
 		var meta: Dictionary = _read_json(dir.path_join(f))
 		if meta.is_empty() or str(meta.get("game", "")) != game:
 			continue
 		out.append({"path": dir.path_join(f), "name": str(meta.get("name", f.get_basename())),
-			"created": int(meta.get("created", 0)), "modified": int(meta.get("modified", 0)),
-			"slot": int(meta.get("slot", 1)), "origin": str(meta.get("origin", "new")), "cleared": str(meta.get("cleared", "")) != ""})
+			"created": integer(meta.get("created"), 0), "modified": integer(meta.get("modified"), 0),
+			"slot": integer(meta.get("slot"), 1), "origin": str(meta.get("origin", "new")), "cleared": str(meta.get("cleared", "")) != ""})
 	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		return a.modified > b.modified or (a.modified == b.modified and str(a.path) < str(b.path)))
 	return out
 
 
 static func _read_json(path: String) -> Dictionary:
-	var text: String = FileAccess.get_file_as_string(path)
+	var text: String = PlayerFile.read(path).get_string_from_utf8()
 	if text == "":
 		return {}
-	var v: Variant = JSON.parse_string(text)
-	return v if v is Dictionary else {}
+	var json: JSON = JSON.new()
+	return json.data if json.parse(text) == OK and json.data is Dictionary else {}
 
 
 ## A new file name in the game's folder (the time, then a number if taken).
@@ -62,7 +100,7 @@ static func new_path(game: String) -> String:
 	var base: String = "level_%d" % int(Time.get_unix_time_from_system())
 	var path: String = dir.path_join(base + "." + EXT)
 	var n: int = 2
-	while FileAccess.file_exists(path):
+	while FileAccess.file_exists(PlayerFile.readable(path)):
 		path = dir.path_join("%s_%d.%s" % [base, n, EXT])
 		n += 1
 	return path
@@ -87,15 +125,12 @@ func save(path: String, level: KeenLevel, meta: Dictionary, trail: PackedVector2
 	for p: Vector2 in trail:
 		t.append([snappedf(p.x, 0.01), snappedf(p.y, 0.01)])
 	var doc: Dictionary = {"megarocket_maker": FORMAT, "game": game, "engine": level.engine,
-		"name": str(meta.get("name", "My level")), "created": int(old.get("created", meta.get("created", now))),
+		"name": str(meta.get("name", "My level")), "created": integer(old.get("created", meta.get("created")), now),
 		"modified": now, "slot": int(meta.get("slot", 1)), "origin": str(meta.get("origin", "new")), "cleared": str(meta.get("cleared", "")),
 		"width": level.width, "height": level.height, "fields": level.fields, "planes": planes, "trail": t}
-	var f: FileAccess = FileAccess.open(path, FileAccess.WRITE)
-	if f == null:
-		error = "cannot write %s (%s)" % [path, error_string(FileAccess.get_open_error())]
+	if not PlayerFile.write(path, JSON.stringify(doc, " ").to_utf8_buffer()):
+		error = "cannot finish saving " + path.get_file()
 		return false
-	f.store_string(JSON.stringify(doc, " "))
-	f.close()
 	return true
 
 
@@ -104,30 +139,28 @@ func save(path: String, level: KeenLevel, meta: Dictionary, trail: PackedVector2
 func load_level(path: String) -> Dictionary:
 	error = ""
 	var doc: Dictionary = _read_json(path)
-	if doc.is_empty() or int(doc.get("megarocket_maker", 0)) != FORMAT:
+	if doc.is_empty() or integer(doc.get("megarocket_maker")) != FORMAT:
 		error = "%s is not a Keen Maker level" % path.get_file()
 		return {}
-	var w: int = int(doc.get("width", 0))
-	var h: int = int(doc.get("height", 0))
-	var level: KeenLevel = KeenLevel.create(str(doc.get("engine", "")), w, h, str(doc.get("name", "")))
-	var planes: Array = doc.get("planes", [])
-	if w <= 0 or h <= 0 or planes.size() != level.planes.size():
+	var w: int = integer(doc.get("width"))
+	var h: int = integer(doc.get("height"))
+	var engine: String = str(doc.get("engine", ""))
+	if not valid_size(engine, w, h) or MakerModel.ENGINES.get(str(doc.get("game", ""))) != engine or integer(doc.get("slot", 1)) < 0:
 		error = "%s: its size or planes are wrong" % path.get_file()
 		return {}
-	for p: int in range(planes.size()):
-		var raw: PackedByteArray = Marshalls.base64_to_raw(str(planes[p])).decompress(w * h * 2, FileAccess.COMPRESSION_DEFLATE)
-		if raw.size() != w * h * 2:
-			error = "%s: plane %d is damaged" % [path.get_file(), p]
-			return {}
-		level.planes[p] = LevelCodec.bytes_to_words(raw)
+	var level: KeenLevel = KeenLevel.create(engine, w, h, str(doc.get("name", "")))
+	if not decode_planes(level, doc.get("planes")):
+		error = "%s: damaged level data" % path.get_file()
+		return {}
 	var fields: Variant = doc.get("fields", {})
 	if fields is Dictionary:
 		for k: String in fields:
-			level.fields[k] = int(fields[k])
+			level.fields[k] = integer(fields[k], 0)
 	var trail: PackedVector2Array = PackedVector2Array()
-	for p: Variant in doc.get("trail", []):
-		if p is Array and (p as Array).size() == 2:
-			trail.append(Vector2(float(p[0]), float(p[1])))
+	if doc.get("trail") is Array:
+		for p: Variant in doc.trail:
+			if p is Array and p.size() == 2 and (p[0] is float or p[0] is int) and (p[1] is float or p[1] is int):
+				trail.append(Vector2(float(p[0]), float(p[1])))
 	doc.erase("planes")
 	doc.erase("trail")
 	return {"level": level, "meta": doc, "trail": trail}
@@ -158,10 +191,11 @@ func duplicate_level(path: String) -> String:
 ## Removes a saved level's file (asked first on the screen). Only files of the maker's own folder.
 func delete(path: String) -> bool:
 	error = ""
-	if path.get_extension() != EXT or not path.get_base_dir().get_base_dir().get_file() == "maker":
+	var game: String = path.get_base_dir().get_file()
+	if path.get_extension() != EXT or not MakerModel.ENGINES.has(game) or path.get_base_dir().simplify_path() != dir_for(game).simplify_path():
 		error = "not a Keen Maker level"
 		return false
-	if DirAccess.remove_absolute(path) != OK:
+	if not PlayerFile.erase(path):
 		error = "cannot remove " + path.get_file()
 		return false
 	return true

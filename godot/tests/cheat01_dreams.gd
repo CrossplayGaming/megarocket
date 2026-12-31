@@ -1,6 +1,6 @@
 # Copyright (C) 2026 the Megarocket contributors. GPL v2 or later. See LICENSE.md.
 extends SceneTree
-## CHEAT-01/02 (Keen Dreams, v1.93 in the host, real time): the Cheat keycap on Options' row opens the
+## CHEAT-01/02 (Keen Dreams, v1.00 and v1.93 in the host, real time): the Cheat keycap on Options' row opens the
 ## cheats as a list in the panel's box; with no game every row is greyed (God mode chosen: a word why).
 ## In a game: Level select enters The Melon Mines as F10+W would (its carts move from the start: the
 ## control); God mode and Infinite ammo go on; Free items gives 99 flowers and the throws cost nothing;
@@ -86,7 +86,6 @@ func _go() -> void:
 	host.settings_path = cfg
 	host.speed = 1.0
 	root.add_child(host)
-	# (--folder=kdreams: v1.00; the registered run is v1.93)
 	var folder: String = T.options().get("folder", "kdreams193")
 	host.start({"id": "kdreams", "title": "Keen Dreams", "version": "v1.00" if folder == "kdreams" else "v1.93", "folder": root_dir.path_join(folder)})
 	var g: Object = host.engine
@@ -128,6 +127,19 @@ func _go() -> void:
 	await _tap(KEY_C)
 	await _pause(0.6)
 	await _shot("cheat01d_cheats")
+	var skip: Dictionary = g._shell_list_rows("cheats")[10]
+	t.ok("Skip is unavailable on the map with a reason", not skip.enabled and skip.desc == "Enter a level first.")
+	var level_rows: Array = g._shell_list_rows("levels:0") + g._shell_list_rows("levels:10")
+	var destinations: Array = []
+	var tips_match: bool = true
+	for row: Dictionary in level_rows:
+		if str(row.key).begins_with("cheat:warp:"):
+			var n: int = int(str(row.key).get_slice(":", 2))
+			destinations.append(n)
+			if not row.enabled or row.desc != "Warp to level %d." % n:
+				tips_match = false
+	t.eq("Both Level select pages list each playable map once", destinations, listed)
+	t.ok("Each warp hint uses the game's level number", tips_match)
 	for i: int in range(11):
 		await _tap(KEY_DOWN)    # Level select... (the twelfth row)
 	await _shot("cheat01d_scrolled")
@@ -211,6 +223,9 @@ func _go() -> void:
 		await _wait(func() -> bool: return int(g.gamestate.mapon) == 0 and bool(g.gamestate.leveldone[2]) and host.controls_live(), 20.0))
 	host.stop()
 	await _wait(func() -> bool: return host.thread == null, 10.0)
+	# After stop, the audio server still holds playback until its next mix.
+	var playback: WeakRef = weakref(host._playback) if host._playback != null else null
 	host.queue_free()
+	t.ok("Playback released at shutdown", await _wait(func() -> bool: return playback == null or playback.get_ref() == null, 1.0))
 	DirAccess.remove_absolute(cfg)
 	t.finish(self)

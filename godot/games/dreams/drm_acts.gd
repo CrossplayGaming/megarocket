@@ -573,12 +573,13 @@ func ThrowPower(x: int, y: int, dir: int) -> void:
 	var startstate: statetype
 
 	if mapon == 15:
-		if gamestate.boobusbombs == 0:
+		if gamestate.boobusbombs == 0 and not cheat_infiniteAmmo:
 			SD_PlaySound(NOWAYSND)
 			return    # no bombs to throw
 		SD_PlaySound(THROWBOMBSND)
-		gamestate.bombsthislevel -= 1
-		gamestate.boobusbombs -= 1
+		if not cheat_infiniteAmmo:    # bombs replace flowers in the boss fight
+			gamestate.bombsthislevel -= 1
+			gamestate.boobusbombs -= 1
 	else:
 		if gamestate.flowerpowers == 0 and not cheat_infiniteAmmo:
 			SD_PlaySound(NOWAYSND)
@@ -2476,6 +2477,10 @@ func shell_in_game() -> bool:
 	return ingame
 
 
+func shell_cheat_in_level() -> bool:
+	return gamestate.mapon != 0
+
+
 func shell_cheat_get(key: String) -> bool:
 	match key:
 		"god": return godmode
@@ -2513,7 +2518,7 @@ func shell_cheat_fire(key: String) -> String:
 			return "99 Flowers, 99 Bombs, 99 Keys"
 		"extra_lives":
 			var before: int = gamestate.lives
-			gamestate.lives = s16(mini(before + CheatsModel.EXTRA_LIVES, CheatsModel.MAX_LIVES))
+			gamestate.lives = CheatsModel.add_lives(before)
 			return "%d Lives" % gamestate.lives if gamestate.lives != before else "Lives Are Full"
 		"skip_level":
 			if gamestate.mapon == 0:

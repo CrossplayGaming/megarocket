@@ -109,15 +109,16 @@ func _init(file_path: String = PATH) -> void:
 func load_file() -> void:
 	_cfg = ConfigFile.new()
 	error = ""
-	if not FileAccess.file_exists(path):
+	var src: String = PlayerFile.readable(path)
+	if not FileAccess.file_exists(src):
 		return
-	var text: String = FileAccess.get_file_as_string(path)
+	var text: String = FileAccess.get_file_as_string(src)
 	var err: int = OK if _looks_like_config(text) else ERR_PARSE_ERROR
 	if err == OK:
 		err = _cfg.parse(text)
 	if err != OK:
 		error = ShellMessages.settings_reset(path.get_file(), error_string(err))
-		DirAccess.rename_absolute(ProjectSettings.globalize_path(path), ProjectSettings.globalize_path(path + ".bad"))
+		DirAccess.rename_absolute(ProjectSettings.globalize_path(src), ProjectSettings.globalize_path(path + ".bad"))
 		_cfg = ConfigFile.new()
 
 
@@ -133,7 +134,7 @@ static func _looks_like_config(text: String) -> bool:
 
 
 func save() -> bool:
-	return _cfg.save(path) == OK
+	return PlayerFile.write(path, _cfg.encode_to_text().to_utf8_buffer())
 
 
 static func valid(name: String, value: Variant) -> bool:

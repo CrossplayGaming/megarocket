@@ -807,6 +807,7 @@ func CK_ACT_MissingFunctions() -> PackedStringArray:
 	return PackedStringArray(missing.keys())
 
 
+## Source-tree diagnostics only. Exported scripts may not have source text.
 ## True when a script later in the chain than this one defines `fn`.
 func _defined_after_decl(fn: StringName) -> bool:
 	var s: Script = get_script()
@@ -2198,13 +2199,15 @@ func FS_CreateUserFile(fileName: String) -> FS_File:
 
 
 ## id_fs.c (fclose): a written file's bytes go to its slot in us_saveFiles.
-func FS_CloseFile(file: FS_File) -> void:
+func FS_CloseFile(file: FS_File, commit: bool = true) -> bool:
 	if fs_userFiles.has(file):
 		var e: Array = fs_userFiles[file]
-		if e[1]:
-			us_saveFiles[e[0]] = file.data
-			_user_write(US_GetSavefileName(e[0]), file.data)    # SAVE-06: kept between sessions
 		fs_userFiles.erase(file)
+		if e[1] and commit:
+			if file.data.is_empty() or not _user_write(US_GetSavefileName(e[0]), file.data):
+				return false
+			us_saveFiles[e[0]] = file.data
+	return true
 
 
 ## remove(): deletes a user file (its saved-game buffer).

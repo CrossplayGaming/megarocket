@@ -98,8 +98,8 @@ func _go() -> void:
 	host.settings_path = sp
 	root.add_child(host)
 	var ok: bool = host.start({"id": "keen1", "title": "Keen 1", "version": "v1.31 EGA", "folder": root_dir.path_join("keen1")})
-	t.ok("the game gets the saved volumes (music %.2f, effects %.2f, two chips %s)" % [host.audio.music_volume, host.audio.effects_volume, host.audio.opl_fx != null],
-		ok and is_equal_approx(host.audio.music_volume, 0.3) and is_equal_approx(host.audio.effects_volume, 0.1) and host.audio.opl_fx != null)
+	t.ok("the game gets the saved volumes (music %.2f, effects %.2f, independent mixer %s)" % [host.audio.music_volume, host.audio.effects_volume, host.audio.block_mixer or host.audio.opl_fx != null],
+		ok and is_equal_approx(host.audio.music_volume, 0.3) and is_equal_approx(host.audio.effects_volume, 0.1) and (host.audio.block_mixer or host.audio.opl_fx != null))
 	var until: int = Time.get_ticks_msec() + 20000
 	while host.frames_made < 50 and Time.get_ticks_msec() < until:
 		await process_frame

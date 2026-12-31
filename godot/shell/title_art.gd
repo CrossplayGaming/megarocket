@@ -5,7 +5,7 @@ extends RefCounted
 ## own title screens, no data shipped): each found game's title screen, made
 ## from the player's own files. Keen 1-3 run their engine headless to the
 ## title (16 emulated seconds, a few seconds of work); Keen 4-6 decode their
-## PIC_TITLESCREEN; Keen Dreams v1.93 its TITLESCR.LBM. A picture is cached
+## PIC_TITLESCREEN; Dreams v1.93 its TITLESCR.LBM and v1.00 title map 20. Cached
 ## in user://titles (the player's machine only) by the files' identity.
 
 const CACHE: String = "user://titles"
@@ -103,7 +103,11 @@ static func _galaxy(found: Dictionary) -> Image:
 
 static func _dreams(found: Dictionary) -> Image:
 	var d: DreamsData = DreamsData.new()
-	if not d.load_game(found.folder) or d.title_shape.is_empty():
+	if not d.load_game(found.folder):
+		return null
+	if d.version == "e100":
+		return _dreams_map(d)
+	if d.title_shape.is_empty():
 		return null
 	var s: Dictionary = d.title_shape
 	var bpr: int = ((int(s.bpr) + 1) >> 1) << 1
@@ -127,15 +131,17 @@ static func _dreams(found: Dictionary) -> Image:
 					n -= 256
 				if n < 0:
 					if n != -128:
+						if src >= data.size() or 1 - n > left:
+							return null
 						var rep: int = data[src]
 						src += 1
 						for k: int in range(-n + 1):
 							planes[p][at] = rep
 							at += 1
 						left -= -n + 1
-					else:
-						left -= 1
 				else:
+					if src + n >= data.size() or n + 1 > left:
+						return null
 					for k: int in range(n + 1):
 						planes[p][at] = data[src]
 						at += 1
@@ -150,4 +156,43 @@ static func _dreams(found: Dictionary) -> Image:
 			for p: int in range(4):
 				c |= (((planes[p] as PackedByteArray)[y * bpr + (x >> 3)] >> bit) & 1) << p
 			idx[y * 320 + x] = c
+	return _from_indices(320, 200, idx)
+
+
+## DemoLoop_Old shows map 20 from tile (5 1/2, 2 3/4). Decode only the
+## graphics used in that viewport, without starting a second game.
+static func _dreams_map(d: DreamsData) -> Image:
+	if not d.has_map(20):
+		return null
+	var m: Dictionary = d.load_map(20)
+	if m.is_empty() or m.width < 26 or m.height < 16:
+		return null
+	var idx := PackedByteArray()
+	idx.resize(320 * 200)
+	var back: Dictionary = {}
+	var front: Dictionary = {}
+	for ty: int in range(2, 16):
+		for tx: int in range(5, 26):
+			var cell: int = ty * m.width + tx
+			var b: int = m.plane[0][cell]
+			var f: int = m.plane[1][cell]
+			if b >= d.NUMTILE16 or f >= d.NUMTILE16M:
+				return null
+			if not back.has(b):
+				var data: PackedByteArray = d.chunk(d.STARTTILE16 + b)
+				back[b] = GalData.unplane(data, 0, 2, 16) if data.size() >= 128 else PackedByteArray()
+			if not front.has(f):
+				var data: PackedByteArray = d.chunk(d.STARTTILE16M + f) if f != 0 else PackedByteArray()
+				front[f] = GalData.unplane_masked(data, 0, 2, 16) if data.size() >= 160 else {}
+			var bg: PackedByteArray = back[b]
+			var fg: Dictionary = front[f]
+			var x0: int = tx * 16 - 88
+			var y0: int = ty * 16 - 44
+			for y: int in range(maxi(0, y0), mini(200, y0 + 16)):
+				for x: int in range(maxi(0, x0), mini(320, x0 + 16)):
+					var p: int = (y - y0) * 16 + x - x0
+					var c: int = bg[p] if not bg.is_empty() else 0
+					if not fg.is_empty():
+						c = (c if fg.mask[p] else 0) | fg.pixels[p]
+					idx[y * 320 + x] = c
 	return _from_indices(320, 200, idx)

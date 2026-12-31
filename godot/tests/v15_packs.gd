@@ -176,8 +176,8 @@ func _pages(found: Dictionary) -> void:
 	await _frames(3)
 	l.closet_button.grab_focus()
 	await _pad(JOY_BUTTON_A)
-	t.ok("A on Keen's Closet opens its page in the window (focus %s)" % _owner(), l.closet_page != null and not l._page.visible
-		and l.closet_page.is_inside_tree() and _owner() == "PrevGame")
+	t.ok("A opens Keen's Closet on the outfits when only one game is installed (focus %s)" % _owner(),
+		l.closet_page != null and not l._page.visible and l.closet_page.is_inside_tree() and _owner() == "PrevOutfit")
 	if l.closet_page != null:
 		var page: ClosetPage = l.closet_page
 		var shown: int = 0

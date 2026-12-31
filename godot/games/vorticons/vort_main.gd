@@ -807,6 +807,13 @@ func DrawPicFile(filename: String) -> void:
 			vm.card.mem_write_block((base + screenoff) & 0xFFFF, bigbuffer.slice(plane * 0x2000 + picoff, plane * 0x2000 + picoff + 40))
 		picoff += 40
 		screenoff += SCREENWIDTH
+	if draw_capture:
+		# DrawPicFile replaces the entire page's visible area after the refresh.
+		# Keep the source picture independently of the card. ReadLevel reuses
+		# bigbuffer before the second preview has finished displaying.
+		draw_list["screen"] = VortData.unplane(bigbuffer, 0, 0x2000, 40, 200)
+		draw_list["play"] = false
+		draw_list["t"] = vm.seconds()
 	vm.out8(SC_INDEX, SC_MAPMASK)
 	vm.out8(SC_INDEX + 1, 0xF)
 	RF_ForceRefresh()
@@ -1021,6 +1028,8 @@ func HandleUserKeys() -> void:
 		ClearKeys()
 		ExpWin(20, 1)
 		cheatmode = not cheatmode
+		if get(&"options") != null:
+			call(&"shell_cheat_set", "god", cheatmode)    # the menu and the next level follow G+O+D
 		if cheatmode:
 			Print("God mode enabled")
 		else:

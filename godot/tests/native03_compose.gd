@@ -119,10 +119,15 @@ func _go() -> void:
 	for b: int in range(50):
 		cf.scan_rows(b * BAND, b * BAND + BAND)
 	var native_frame: PackedByteArray = cf.frame_pixels.duplicate()
+	cf.blit.free()
 	cf.blit = null
 	cf.begin_frame()
 	for b: int in range(50):
 		cf.scan_rows(b * BAND, b * BAND + BAND)
 	t.ok("a whole frame: the same frame_pixels with and without the native class",
 			cf.frame_pixels.size() == native_frame.size() and cf.frame_pixels == native_frame)
+	blit.free()
+	var id: int = c.blit.get_instance_id()
+	c = null
+	t.ok("The EGA card releases its native helper", not is_instance_id_valid(id))
 	t.finish(self)

@@ -4,7 +4,7 @@ extends SceneTree
 ## conversion of the screen surface into the card's four planes (_write_rows) and the surface copies
 ## (VL_SurfaceToSurface, VL_SurfaceToSelf) are run on random surfaces, scroll offsets and rectangles (some
 ## reaching past the surface's edges, the case the old loops guarded byte by byte) against the old loops,
-## kept here as the reference.
+## kept here as the reference. The Dreams panel checks include the first display before a map loads.
 
 var t: T = T.new()
 
@@ -146,7 +146,111 @@ func _init() -> void:
 			bad_rect += 1
 	t.eq("one-bit pictures through a plane mask: every byte as before (150 random)", bad_1bpp, 0)
 	t.eq("masked fills: every byte as before (150 random rectangles)", bad_rect, 0)
+	_refresh_tiles(g, rng)
+	g.CK_ReleaseLinks()
+	g.RF_Shutdown()
+	_dreams_panel()
 	t.finish(self)
+
+
+## Count reads instead of timing a slow machine. Before the first map, Dreams 1.93 has no
+## update terminator. A panel with no more marked tiles used to probe 65,535 bytes per redraw.
+class PanelScan extends DreamsGame:
+	var last_read: int = 0
+
+	func _vw_update_at(i: int) -> int:
+		last_read = i
+		return super._vw_update_at(i)
+
+
+func _dreams_panel() -> void:
+	var g := PanelScan.new()
+	g.vm = DosMachine.new()
+	g.linewidth = g.SCREENWIDTH_EGA
+	g.bufferofs = 0x4000
+	g.displayofs = 0
+	g.updateptr = 9
+	var size: int = g.UPDATEWIDE * g.UPDATEHIGH
+	g.blockstarts.resize(size)
+	for i: int in range(size):
+		g.blockstarts[i] = (i / g.UPDATEWIDE) * 16 * g.linewidth + (i % g.UPDATEWIDE) * 2
+	for marked: Array in [[], [0], [0, 1, 2, g.UPDATEWIDE + 3, size - 2]]:
+		for marker: int in [0, 1]:
+			g.update.resize(g.updateptr + size + 2)
+			g.update.fill(0)
+			g.update[g.updateptr + size] = marker
+			g.update[g.updateptr + size + 1] = 3 if marker else 0
+			var cleared: PackedByteArray = g.update.duplicate()
+			var want: Array = _planes(g.vm.card)
+			for plane: int in range(4):
+				want[plane].fill(0)
+				for k: int in range(16 * g.UPDATEHIGH * g.linewidth):
+					want[plane][g.bufferofs + k] = (k + plane * 41) % 255 + 1
+			_set_planes(g.vm.card, want)
+			for idx: int in marked:
+				g.update[g.updateptr + idx] = 1
+				for line: int in range(16):
+					var dst: int = g.blockstarts[idx] + line * g.linewidth
+					for plane: PackedByteArray in want:
+						plane[dst] = plane[g.bufferofs + dst]
+						plane[dst + 1] = plane[g.bufferofs + dst + 1]
+			var now: int = g.vm.now
+			g.last_read = 0
+			g.VWL_UpdateScreenBlocks()
+			var which: String = "Dreams panel, %d tiles, marker %d" % [marked.size(), marker]
+			t.ok(which + " stops at the end of the update map", g.last_read <= g.updateptr + size)
+			t.ok(which + " copies and clears only the marked tiles without advancing time",
+				g.vm.now == now and g.update == cleared and _planes(g.vm.card) == want)
+	g.release_links()
+
+
+## Compare the fast render paths against the original per-tile accessors at the map edges,
+## inside the map and across the wrap in the circular dirty-block buffer.
+func _refresh_tiles(g: GalMenu, rng: RandomNumberGenerator) -> void:
+	var mw: int = 47
+	var mh: int = 29
+	g.ca_mapOn = 1
+	g.CA_MapHeaders[1] = {"width": mw, "height": mh}
+	g.rf_mapWidthTiles = mw
+	g.rf_mapHeightTiles = mh
+	for p: int in range(2):
+		var plane: PackedInt32Array = PackedInt32Array()
+		plane.resize(mw * mh)
+		for i: int in range(plane.size()):
+			plane[i] = i + 1 + p * plane.size()
+		g.CA_mapPlanes[p] = plane
+	var bad: int = 0
+	for reach: int in [0, 4, 16]:
+		g.wide_tiles = reach
+		for at: Vector2i in [Vector2i.ZERO, Vector2i(12, 6), Vector2i(26, 15), Vector2i(0, 15), Vector2i(26, 0)]:
+			g.rf_scrollXUnit = at.x << 8
+			g.rf_scrollYUnit = at.y << 8
+			g._capture_draw_list(&"")
+			var list: Dictionary = g._draw_pending
+			for i: int in range(list.gw * list.gh):
+				var x: int = list.gx + i % list.gw
+				var y: int = list.gy + i / list.gw
+				var inside: bool = x >= 0 and x < mw and y >= 0 and y < mh
+				if list.bg[i] != (g.CA_TileAtPos(x, y, 0) if inside else -1) or list.fg[i] != (g.CA_TileAtPos(x, y, 1) if inside else 0):
+					bad += 1
+	t.eq("Both captured planes match the tile accessor, including wide borders", bad, 0)
+	g.rf_tileBuffer = GalLib.VL_Surface.new(g.RF_BUFFER_WIDTH_PIXELS, g.RF_BUFFER_HEIGHT_PIXELS)
+	g.vl_screen = GalLib.VL_Surface.new(g.RF_BUFFER_WIDTH_PIXELS, g.RF_BUFFER_HEIGHT_PIXELS)
+	g.rf_tileBuffer.pixels.fill(123)
+	for start: int in [0, 1, g.RF_BUFFER_SIZE - 1, g.RF_BUFFER_SIZE * 3 + 15]:
+		g.rf_dirtyBufferOffset = start
+		g.vl_screen.pixels.fill(0)
+		for y: int in range(g.RF_BUFFER_HEIGHT_TILES):
+			for x: int in range(g.RF_BUFFER_WIDTH_TILES):
+				g.RFL_MarkBlockDirty(x, y, rng.randi_range(0, 3), -1)
+		g.RFL_UpdateTiles()
+		var wrong: int = 0
+		for y: int in range(g.RF_BUFFER_HEIGHT_TILES):
+			for x: int in range(g.RF_BUFFER_WIDTH_TILES):
+				var pixel: int = g.vl_screen.pixels[y * 16 * g.vl_screen.w + x * 16]
+				if pixel != (123 if g.RFL_IsBlockDirty(x, y, -1) == 1 else 0):
+					wrong += 1
+		t.eq("Only dirty blocks copied, offset %d" % start, wrong, 0)
 
 
 func _ref_1bpp_pm(src: PackedByteArray, so: int, dst: PackedByteArray, x: int, y: int, pitch: int, w: int, h: int, colour: int, mapmask: int) -> void:

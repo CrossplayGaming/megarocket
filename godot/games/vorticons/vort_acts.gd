@@ -671,7 +671,7 @@ func KeenJump() -> void:
 func KeenShoot() -> void:
 	obon.temp1 = obon.temp1 + tics
 	if obon.temp2 == 0 and obon.temp1 > 1:
-		if gamestate.ammo != 0:
+		if gamestate.ammo != 0 or cheat_infiniteAmmo:
 			PlaySound(SND.KEENFIRESND)
 			if not cheat_infiniteAmmo:
 				gamestate.ammo -= 1
@@ -1370,14 +1370,18 @@ func shell_quick_key(code: int) -> bool:
 			return true
 		if not _quick_confirm("Quicksave (Y/N)?"):
 			return true
-		_quick = {"level": level, "state": _quick_state()}
-		_quick_write()
+		var slot: Dictionary = {"game": data.ext, "level": level, "state": _quick_state()}
+		if _quick_path() != "" and not PlayerFile.write(_quick_path(), var_to_bytes(slot)):
+			_quick_say("Save failed. Check storage")
+			return true
+		_quick = slot
 		_quick_say("Game quicksaved")
 		return true
 	if _quick.is_empty():
 		_quick_read()
 	if _quick.is_empty():
-		_quick_say("No quicksave yet")
+		var exists: bool = _quick_path() != "" and FileAccess.file_exists(PlayerFile.readable(_quick_path()))
+		_quick_say("Bad save. Try another slot" if exists else "No quicksave yet")
 		return true
 	if not _quick_confirm("Quickload (Y/N)?"):
 		return true
@@ -1434,20 +1438,23 @@ func _quick_state() -> Dictionary:
 		if typeof(v) in [TYPE_CALLABLE, TYPE_OBJECT, TYPE_SIGNAL]:
 			continue
 		out[prop.name] = v
-	return out
+	# Packed arrays, including the mutable level buffer, are shared by reference in GDScript.
+	return out.duplicate(true)
 
 
 ## A variable a quickload leaves as it is (QUICK_KEEP, and the shell's cheat flags: the player's choice).
 func _quick_keeps(name: String) -> bool:
-	return QUICK_KEEP.has(name) or name.begins_with("cheat_")
+	return QUICK_KEEP.has(name) or name == "cheatmode" or name.begins_with("cheat_") \
+		or name.begins_with("shell_") or name.begins_with("controls_")
 
 
 ## The quicksave put back: every variable it holds (state_restore's way, the machine left running).
 func _quick_apply() -> void:
 	_quick_restore = false
-	var snap: Dictionary = _quick.state
+	var snap: Dictionary = _quick.state.duplicate(true)
 	for prop: Dictionary in get_property_list():
-		if (prop.usage & PROPERTY_USAGE_SCRIPT_VARIABLE) == 0 or not snap.has(prop.name):
+		if (prop.usage & PROPERTY_USAGE_SCRIPT_VARIABLE) == 0 or not snap.has(prop.name) \
+				or NOT_STATE.has(prop.name) or _quick_keeps(prop.name):
 			continue
 		var cur: Variant = get(prop.name)
 		var val: Variant = snap[prop.name]
@@ -1466,27 +1473,44 @@ func _quick_path() -> String:
 	return save_dir.path_join("QUICK." + data.ext) if save_dir != "" else ""
 
 
-func _quick_write() -> void:
+func _quick_read() -> void:
 	var path: String = _quick_path()
 	if path == "":
 		return
-	DirAccess.make_dir_recursive_absolute(save_dir)
-	var f: FileAccess = FileAccess.open(path + ".TMP", FileAccess.WRITE)
-	if f == null:
+	var raw: PackedByteArray = PlayerFile.read(path)
+	if raw.size() < 12 or raw.decode_var_size(0, false) != raw.size():
 		return
-	f.store_buffer(var_to_bytes(_quick))
-	f.close()
-	DirAccess.remove_absolute(path)
-	DirAccess.rename_absolute(path + ".TMP", path)
+	var slot: Variant = raw.decode_var(0, false)
+	if slot is Dictionary and _valid_quick(slot):
+		_quick = slot
 
 
-func _quick_read() -> void:
-	var path: String = _quick_path()
-	if path == "" or not FileAccess.file_exists(path):
-		return
-	var v: Variant = bytes_to_var(FileAccess.get_file_as_bytes(path))
-	if v is Dictionary and (v as Dictionary).has("level") and (v as Dictionary).has("state"):
-		_quick = v
+## Older saves lack the episode field. Check the level and the fixed-size records before
+## changing worlds, so a damaged file cannot leave Keen stranded halfway through a load.
+func _valid_quick(slot: Dictionary) -> bool:
+	if slot.get("game", data.ext) != data.ext or not slot.get("level") is int \
+			or slot.level < 1 or slot.level > NUMLEVELS or not slot.get("state") is Dictionary:
+		return false
+	var s: Dictionary = slot.state
+	if s.get("level") != slot.level or not s.get("gamestate") is Dictionary \
+			or not s.gamestate.get("bytes") is PackedByteArray or s.gamestate.bytes.size() != GameState.SIZE \
+			or not s.get("bigbuffer") is PackedByteArray or s.bigbuffer.size() != bigbuffer.size() \
+			or not s.get("mapplane") is PackedInt32Array or s.mapplane.size() != mapplane.size() \
+			or not s.get("numobj") is int or s.numobj < 0 or s.numobj > MAXOBJECTS \
+			or not s.get("pobjcount") is int or s.pobjcount < 0 or s.pobjcount > MAXPOBJECTS:
+		return false
+	for key: String in ["objlist", "pobjlist"]:
+		var items: Array = get(key)
+		if not s.get(key) is Array or s[key].size() != items.size():
+			return false
+		var fields: Dictionary = items[0].to_dict()
+		for item: Variant in s[key]:
+			if not item is Dictionary:
+				return false
+			for field: String in fields:
+				if typeof(item.get(field)) != typeof(fields[field]):
+					return false
+	return true
 
 
 # ===================================================================== the shell's cheats (CHEAT-01)
@@ -1520,6 +1544,10 @@ func shell_warp_to(n: int) -> String:
 
 func shell_in_game() -> bool:
 	return shell_playing
+
+
+func shell_cheat_in_level() -> bool:
+	return shell_in_level
 
 
 func shell_cheat_get(key: String) -> bool:
@@ -1561,7 +1589,7 @@ func shell_cheat_fire(key: String) -> String:
 			return "Pogo, keys, 100 shots" if episode == 1 else "Keys, 100 shots"
 		"extra_lives":
 			var before: int = gamestate.lives
-			gamestate.lives = mini(before + CheatsModel.EXTRA_LIVES, CheatsModel.MAX_LIVES)
+			gamestate.lives = CheatsModel.add_lives(before)
 			return "%d lives" % gamestate.lives if gamestate.lives != before else "Lives are full"
 		"skip_level":
 			if not shell_in_level:

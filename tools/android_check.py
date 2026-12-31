@@ -21,9 +21,8 @@ games, and Keen 1 starts from its tile and draws, with no errors.
 
 With --export (SHELL-10 on the device): the launcher's export of the seven development copies
 (godot/tests/make_export.gd) is pushed to the emulator's Download/Megarocket Games and imported in
-one pick; all seven come in, the launcher finds 7 of 7, and each of Keen 1-6 starts from its tile
+one pick; all seven come in, the launcher finds 7 of 7, and each game starts from its tile
 by keyboard (right arrow to it, Enter) after a fresh start of the app and draws, with no errors.
-(Keen Dreams plays once its engine is ported, SIM-D-01.)
 
 With --back (AND-04, after --export): Back closes the how-to page; in Keen 1, Back reaches the game
 as Escape (the picture changes, the app stays); on the launcher itself Back sends the app to the
@@ -32,6 +31,7 @@ background (still running, no longer in front), never quitting it.
 import os
 import re
 import shutil
+import tempfile
 import subprocess
 import sys
 import time
@@ -51,6 +51,8 @@ JAVA = Path("C:/Program Files/Android/Android Studio/jbr")
 PACKAGE = "org.megarocket.app"
 ACTIVITY = PACKAGE + "/com.godot.game.GodotAppLauncher"
 AVD = "megarocket_test"
+SERIAL = os.environ.get("MR_TEST_EMULATOR", "emulator-5584")
+OUTPUT = ROOT / "build" / "android" / "checks"
 
 
 def _kit():
@@ -96,30 +98,70 @@ def export():
 
 def adb(*args, timeout=120):
     env = dict(os.environ, MSYS_NO_PATHCONV="1")
-    return subprocess.run([str(ADB), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
+
+    def call(command, seconds):
+        return subprocess.run([str(ADB), "-s", SERIAL, *command], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=seconds, env=env)
+
+    result = call(args, timeout)
+    # A restarted adb server can answer before the running emulator has
+    # re-registered. Retry only a command that never reached a device.
+    if result.returncode and (f"device '{SERIAL}' not found" in result.stderr or
+                              "device offline" in result.stderr or "no devices/emulators" in result.stderr):
+        call(["wait-for-device"], 30)
+        result = call(args, timeout)
+    if result.returncode and args[0] not in ("emu", "logcat"):
+        print(f"  adb {args}: {result.stderr.strip()} {result.stdout[-160:].strip()}")
+    return result
 
 
 def ensure_emulator():
-    if "emulator-" in adb("devices").stdout:
-        return True
-    log = open(Path("F:/KeenReworkWork/android/emulator.log"), "w")
-    subprocess.Popen([str(EMULATOR), "-avd", AVD, "-gpu", "host", "-no-audio", "-no-snapshot-save", "-no-boot-anim"],
-                     stdout=log, stderr=subprocess.STDOUT)
+    # This suite resets the app. Never choose the first attached phone or
+    # another developer's emulator when the test AVD is unavailable.
+    if not re.fullmatch(r"emulator-[0-9]+", SERIAL):
+        return False
+    def listed():
+        devices = subprocess.run([str(ADB), "devices"], capture_output=True, text=True).stdout
+        return SERIAL in devices.split()
+
+    # The console can already own the port while a restarted ADB server
+    # is still enumerating devices. Never boot a duplicate on that port.
+    for _ in range(5):
+        if listed():
+            break
+        console = adb("emu", "avd", "name")
+        if console.returncode == 0:
+            if AVD not in console.stdout.splitlines():
+                return False
+            break
+        time.sleep(1)
+    else:
+        with (OUTPUT / "emulator.log").open("w") as log:
+            subprocess.Popen([str(EMULATOR), "-avd", AVD, "-port", SERIAL.split("-")[1],
+                              "-gpu", "host", "-no-audio", "-no-snapshot-save", "-no-boot-anim",
+                              "-read-only", "-no-window"], stdout=log, stderr=subprocess.STDOUT)
     for _ in range(120):
-        time.sleep(5)
-        if adb("shell", "getprop", "sys.boot_completed").stdout.strip() == "1":
-            return True
+        if listed() and adb("shell", "getprop", "sys.boot_completed").stdout.strip() == "1":
+            return AVD in adb("emu", "avd", "name").stdout.splitlines()
+        time.sleep(2)
     return False
 
 
 def screenshot(path):
-    path.write_bytes(subprocess.run([str(ADB), "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout)
     from PIL import Image
-    return Image.open(path).convert("RGB")
+    for attempt in range(3):
+        adb("wait-for-device", timeout=30)
+        frame = subprocess.run([str(ADB), "-s", SERIAL, "exec-out", "screencap", "-p"],
+                               capture_output=True, timeout=60)
+        if frame.stdout.startswith(b"\x89PNG") and b"IEND" in frame.stdout[-12:]:
+            path.write_bytes(frame.stdout)
+            return Image.open(path).convert("RGB")
+        time.sleep(1)
+    raise RuntimeError(f"Could not capture {path.name}: {frame.stderr.decode(errors='replace')}")
 
 
 def tap_fraction(fx, fy):
-    im = screenshot(Path("F:/KeenReworkWork/android/tap.png"))
+    im = screenshot(OUTPUT / "tap.png")
     adb("shell", "input", "tap", str(int(im.size[0] * fx)), str(int(im.size[1] * fy)))
 
 
@@ -157,7 +199,7 @@ def import_stage(ok):
     data = Path(common.config()["game_data"]) / "keen1"
     adb("shell", "rm", "-rf", "/sdcard/Download/Keen1")
     adb("push", str(data), "/sdcard/Download/Keen1", timeout=300)
-    tap_fraction(0.728, 0.092)          # Import games (the launcher's own UI)
+    adb("shell", "input", "keyevent", "66")          # Import games (the launcher's own UI)
     time.sleep(3)
     if not visible_text("Keen1"):
         tap_text("Download")
@@ -171,7 +213,7 @@ def import_stage(ok):
     tap_fraction(0.23, 0.44)            # the Keen 1 tile
     log = wait_log(r"Started Commander Keen 1", 20)
     time.sleep(8)
-    im = screenshot(Path("F:/KeenReworkWork/android/keen1.png"))
+    im = screenshot(OUTPUT / "keen1.png")
     colours = len(im.resize((160, 80)).getcolors(maxcolors=160 * 80))
     ok(f"Keen 1 starts from its tile and draws ({colours} colours)", "Started Commander Keen 1" in log and colours > 4)
     log = adb("logcat", "-d", "-s", "godot:V").stdout
@@ -180,51 +222,62 @@ def import_stage(ok):
     adb("shell", "am", "force-stop", PACKAGE)
 
 
-TITLES = ["Commander Keen 1", "Commander Keen 2", "Commander Keen 3", "Commander Keen 4", "Commander Keen 5", "Commander Keen 6"]
+TITLES = ["Commander Keen 1", "Commander Keen 2", "Commander Keen 3", "Commander Keen 4", "Commander Keen 5", "Commander Keen 6", "Keen Dreams"]
 
 
 def export_stage(ok):
     import gdtest
-    out = Path("F:/KeenReworkWork/android/export")
-    shutil.rmtree(out, ignore_errors=True)
-    code, text = gdtest.run("make_export", [f"--out={out.as_posix()}"], timeout=600.0, quiet=True)
-    folder = out / "Megarocket Games"
-    ok("the launcher's export of the seven games is written", code == common.PASS and (folder / "megarocket-export.json").exists())
-    adb("shell", "rm", "-rf", "/sdcard/Download/Megarocket Games")
-    adb("push", str(folder), "/sdcard/Download/", timeout=600)
+    # Keep temporary exports of the player's game files out of build/.
+    with tempfile.TemporaryDirectory(prefix="mr_android_export_") as tmp:
+        out = Path(tmp)
+        code, text = gdtest.run("make_export", [f"--out={out.as_posix()}"], timeout=600.0, quiet=True)
+        folder = out / "Megarocket Games"
+        ok("the launcher's export of the seven games is written", code == common.PASS and (folder / "megarocket-export.json").exists())
+        adb("shell", "rm", "-rf", "'/sdcard/Download/Megarocket Games'")
+        if adb("push", str(folder), "/sdcard/Download/", timeout=600).returncode:
+            ok("transfer the seven game folders to the test emulator", False)
+            return
     adb("shell", "am", "force-stop", PACKAGE)
     adb("shell", "pm", "clear", PACKAGE)
     adb("logcat", "-c")
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
-    wait_log(r"No games found yet", 30)
-    tap_fraction(0.728, 0.092)          # Import games
+    wait_log(r"No games yet", 30)
+    adb("shell", "input", "keyevent", "66")          # Import games
     time.sleep(3)
     if not visible_text("Megarocket Games"):
         tap_text("Download")
     picked = tap_text("Megarocket Games") and tap_text("Use this folder") and tap_text("Allow")
     ok("the picker reached Download/Megarocket Games and its access was granted", picked)
+    if not picked:
+        screenshot(OUTPUT / "picker.png")
+        return
     log = wait_log(r"(Imported: .*\n.*){7}|Not imported", 240)
     imported = len(re.findall(r"Imported: ", log))
     ok(f"all seven games imported in one pick ({imported})", imported == 7 and "Not imported" not in log)
     adb("shell", "input", "keyevent", "66")    # Done
     log = wait_log(r"7 of 7 games found", 60)
     ok("the launcher finds 7 of 7", "7 of 7 games found" in log)
+    if "7 of 7 games found" not in log:
+        return
     for i, title in enumerate(TITLES):
         adb("shell", "am", "force-stop", PACKAGE)
         adb("logcat", "-c")
         adb("shell", "am", "start", "-W", "-n", ACTIVITY)
         wait_log(r"7 of 7 games found", 60)
         time.sleep(2)
+        if i == 0:
+            screenshot(OUTPUT / "library.png")
         for _ in range(i):
             adb("shell", "input", "keyevent", "22")    # right
             time.sleep(0.3)
         adb("shell", "input", "keyevent", "66")        # Enter
         log = wait_log("Started " + title, 20)
-        time.sleep(10)
-        im = screenshot(Path(f"F:/KeenReworkWork/android/play_{i + 1}.png"))
+        time.sleep(8)
+        im = screenshot(OUTPUT / f"play_{i + 1}.png")
         colours = len(im.resize((160, 80)).getcolors(maxcolors=160 * 80))
         log = adb("logcat", "-d", "-s", "godot:V").stdout
-        errors = [l for l in log.splitlines() if "SCRIPT ERROR" in l or ("E godot" in l and "ERROR:" in l) or "stopped" in l]
+        errors = [l for l in log.splitlines() if "SCRIPT ERROR" in l or ("E godot" in l and "ERROR:" in l) or "stopped" in l
+                  or "not ported yet" in l]
         ok(f"{title} starts by keyboard and draws ({colours} colours)" + (f"; first error: {errors[0][-120:]}" if errors else ""),
            ("Started " + title) in log and colours > 4 and not errors)
     adb("shell", "am", "force-stop", PACKAGE)
@@ -236,7 +289,7 @@ def back_stage(ok):
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
     wait_log(r"games found", 60)
     time.sleep(2)
-    tap_fraction(0.88, 0.092)                   # How to add games
+    tap_fraction(0.79, 0.86)                   # How to add games
     time.sleep(2)
     adb("shell", "input", "keyevent", "4")      # Back
     log = wait_log(r"Back: page closed", 10)
@@ -249,11 +302,11 @@ def back_stage(ok):
     adb("shell", "input", "keyevent", "66")     # Enter on the focused tile (Keen 1)
     wait_log(r"Started Commander Keen 1", 20)
     time.sleep(8)
-    before = screenshot(Path("F:/KeenReworkWork/android/back_before.png"))
+    before = screenshot(OUTPUT / "back_before.png")
     adb("shell", "input", "keyevent", "4")
     log = wait_log(r"Back: Escape to the game", 10)
     time.sleep(4)
-    after = screenshot(Path("F:/KeenReworkWork/android/back_after.png"))
+    after = screenshot(OUTPUT / "back_after.png")
     alive = adb("shell", "pidof", PACKAGE).stdout.strip() != ""
     changed = before.tobytes() != after.tobytes()
     ok(f"in Keen 1, Back reaches the game as Escape (picture changed {changed}, app running {alive})",
@@ -276,6 +329,7 @@ def back_stage(ok):
 
 
 def main():
+    OUTPUT.mkdir(parents=True, exist_ok=True)
     checks = []
 
     def ok(label, cond):
@@ -307,11 +361,9 @@ def main():
     ok(f"the seven tiles' messages ({tiles} games looked for)", tiles >= 7)
     errors = [l for l in log.splitlines() if "SCRIPT ERROR" in l or ("E godot" in l and "ERROR:" in l)]
     ok("no errors in the app's log" + (f" (first: {errors[0][-120:]})" if errors else ""), not errors)
-    shot = Path("F:/KeenReworkWork/android/launcher.png")
-    shot.write_bytes(subprocess.run([str(ADB), "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout)
+    shot = (OUTPUT / "launcher.png")
     try:
-        from PIL import Image
-        im = Image.open(shot).convert("RGB")
+        im = screenshot(shot)
         colours = len(im.resize((160, 80)).getcolors(maxcolors=160 * 80))
         ok(f"the screen is the launcher, not a flat colour ({colours} colours; {shot})", colours > 8)
     except Exception as err:      # a screenshot that cannot be read proves nothing
@@ -320,7 +372,7 @@ def main():
         import_stage(ok)
     if "--export" in sys.argv:
         export_stage(ok)
-    if "--back" in sys.argv:
+    if "--back" in sys.argv and all(checks):
         back_stage(ok)
     print(f"{sum(checks)} of {len(checks)} checks passed")
     return 0 if all(checks) else 1

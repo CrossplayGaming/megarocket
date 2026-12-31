@@ -459,37 +459,16 @@ func load_user_files() -> void:
 ## A file the game has just written, to user_dir: the new bytes written beside the old file first, and
 ## only then put in its place (the old one kept as .BAK until then), so a write cut short never leaves a
 ## half file where the last good one was (SAVE-03). Empty bytes: the file removed.
-func _user_write(name: String, bytes: PackedByteArray) -> void:
+func _user_write(name: String, bytes: PackedByteArray) -> bool:
 	if user_dir == "":
-		return
-	DirAccess.make_dir_recursive_absolute(user_dir)
+		return true
 	var path: String = user_dir.path_join(name)
-	if bytes.is_empty():
-		DirAccess.remove_absolute(path)
-		return
-	var tmp: String = path + ".TMP"
-	var f: FileAccess = FileAccess.open(tmp, FileAccess.WRITE)
-	if f == null:
-		push_error("%s: cannot write (%s)" % [tmp, error_string(FileAccess.get_open_error())])
-		return
-	f.store_buffer(bytes)
-	f.close()
-	var bak: String = path + ".BAK"
-	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(bak)
-		DirAccess.rename_absolute(path, bak)
-	DirAccess.rename_absolute(tmp, path)
-	DirAccess.remove_absolute(bak)
+	return PlayerFile.erase(path) if bytes.is_empty() else PlayerFile.write(path, bytes)
 
 
-## A file from user_dir (its .BAK when the last write was cut short before the swap); empty: none.
 func _user_read(name: String) -> PackedByteArray:
-	var path: String = user_dir.path_join(name)
-	if FileAccess.file_exists(path):
-		return FileAccess.get_file_as_bytes(path)
-	if FileAccess.file_exists(path + ".BAK"):
-		return FileAccess.get_file_as_bytes(path + ".BAK")
-	return PackedByteArray()
+	return PlayerFile.read(user_dir.path_join(name))
+
 
 class US_Savefile:
 	var id: String = ""
@@ -649,27 +628,33 @@ func US_SaveConfig() -> void:
 	_user_write("CONFIG." + data.ext, f)
 
 
+const SAVE_HEADER_SIZE: int = 8 + US_MAX_SAVEDGAMENAME_LEN + 1 + 1
+
+
+## The DOS signature includes the executable's printX offset. Use the same
+## check when opening a slot as when listing it, even if the slot changed.
+func _save_header(h: PackedByteArray) -> US_Savefile:
+	if h.size() < SAVE_HEADER_SIZE or h[3] != 0 or _cstr(h, 0, 4) != data.ext:
+		return null
+	var offset: int = h.decode_u16(4)
+	if offset != CK_INT("ck_exe_printXOffset", 0xF00D):
+		return null
+	var entry: US_Savefile = US_Savefile.new()
+	entry.id = data.ext
+	entry.printXOffset = offset
+	entry.used = true    # the stored flag can be false on a first save
+	entry.name = _cstr(h, 8, US_MAX_SAVEDGAMENAME_LEN + 1)
+	return entry
+
+
 func US_GetSavefiles() -> void:
 	us_savefiles = []
 	for i: int in range(US_MAX_NUM_OF_SAVED_GAMES):
-		var psfe: US_Savefile = US_Savefile.new()
-		var h: PackedByteArray = us_saveFiles[i]
-		var valid: bool = false
-		# id[4], printXOffset u16, used (bool as u16), name[33], one byte of padding
-		if h.size() >= 4 + 2 + 2 + 33 + 1:
-			psfe.id = _cstr(h, 0, 4)
-			psfe.printXOffset = GalData.u16(h, 4)
-			psfe.used = GalData.u16(h, 6) != 0
-			psfe.name = _cstr(h, 8, US_MAX_SAVEDGAMENAME_LEN + 1)
-			if h.slice(0, 4).get_string_from_ascii().substr(0, 4) == data.ext.substr(0, 4) and \
-					psfe.printXOffset == CK_INT("ck_exe_printXOffset", 0xF00D):
-				valid = true
-		if not valid:
+		var psfe: US_Savefile = _save_header(us_saveFiles[i])
+		if psfe == null:
+			psfe = US_Savefile.new()
 			psfe.id = data.ext
-			psfe.used = false
 			psfe.name = "Empty"
-		else:
-			psfe.used = true
 		us_savefiles.append(psfe)
 
 

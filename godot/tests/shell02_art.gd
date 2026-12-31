@@ -16,8 +16,8 @@ func _init() -> void:
 
 func _go() -> void:
 	var root_dir: String = T.options().get("game_data", "")
-	for id: String in ["keen1", "keen4"]:
-		var f: Dictionary = {"id": id, "version": "test", "folder": root_dir.path_join(id), "status": "ok", "title": id}
+	for id: String in ["keen1", "keen4", "kdreams", "kdreams193"]:
+		var f: Dictionary = {"id": "kdreams" if id == "kdreams193" else id, "version": "test", "folder": root_dir.path_join(id), "status": "ok", "title": id}
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(TitleArt.cache_path(f)))
 		var t0: int = Time.get_ticks_msec()
 		var img: Image = TitleArt.make(f)

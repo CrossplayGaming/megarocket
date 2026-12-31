@@ -15,6 +15,29 @@ extends SceneTree
 var t: T = T.new()
 
 
+## Observe the actual output on the mixing thread. Rewinding and rendering the
+## live chip from the test thread could change the notes or race the next fill.
+class MonitoredHost extends GameHost:
+	var peak: float = 0.0
+	var writes: int = 0
+
+	func _push_samples(samples: PackedVector2Array) -> void:
+		super(samples)
+		var high: float = 0.0
+		for v: Vector2 in samples:
+			high = maxf(high, absf(v.x))
+		_mutex.lock()
+		peak = maxf(peak, high)
+		writes = audio.writes_applied
+		_mutex.unlock()
+
+	func heard_music() -> bool:
+		_mutex.lock()
+		var heard: bool = writes > 1000 and peak > 0.01
+		_mutex.unlock()
+		return heard
+
+
 func _init() -> void:
 	_go.call_deferred()
 
@@ -42,7 +65,7 @@ func _go() -> void:
 		t.finish(self)
 		return
 	# ---- Keen 4: play, then quit through the game's own menu
-	var host: GameHost = GameHost.new()
+	var host := MonitoredHost.new()
 	host.speed = 1.0    # real time: a key held for a moment, as a player would
 	root.add_child(host)
 	var ended: Array = [false, ""]
@@ -56,16 +79,9 @@ func _go() -> void:
 		t.ok("frames reach the screen side (%d made, %d shown)" % [host.frames_made, host.frames_shown], shown)
 		# sound: the title's AdLib music reaches the mixer and makes a signal
 		# (the intro is silent; the demo's music starts after the title, about 19 s in)
-		await _wait(func() -> bool: return host.audio != null and host.audio.events.size() > 1000, 45.0)
-		var a: HostAudio = host.audio
-		var peak: float = 0.0
-		if a != null and a.events.size() > 0:
-			a.t = float(a.events[a.events.size() - 1][0])    # render where the music is (headless has no audio output)
-			a._next = 0
-			for v: Vector2 in a.render(8192):
-				peak = maxf(peak, absf(v.x))
-		t.ok("the game's AdLib writes reach the mixer (%d events, OPL %s) and make sound (peak %.3f)" %
-			[a.events.size() if a != null else 0, a != null and a.opl != null, peak], a != null and a.events.size() > 1000 and a.opl != null and peak > 0.01)
+		var heard: bool = await _wait(host.heard_music, 45.0)
+		t.ok("the game's AdLib writes reach the output (%d writes, peak %.3f)" % [host.writes, host.peak],
+			heard and host.audio != null and host.audio.opl != null)
 		# keys: Escape until the control panel is up (the first may only skip the
 		# intro), then Q (QUIT) and Y to confirm
 		var g4: GalGame = host.engine

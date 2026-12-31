@@ -130,12 +130,21 @@ func build(levels: Array, parts: MakerParts) -> void:
 				by_place[pk] = {}
 			by_place[pk][k] = int(by_place[pk].get(k, 0)) + 1
 		var pieces: Dictionary = {}
+		var tops: Dictionary = {}
 		for s: int in by_shape:
 			pieces[s] = _most(by_shape[s])
+			# A shape found in the original maps can be a wall or ceiling.
+			# Also learn which pieces of this material can hold Keen's feet.
+			var solid: Dictionary = {}
+			for k: int in by_shape[s]:
+				if parts.props(k & 0xFFFF).n != 0:
+					solid[k] = by_shape[s][k]
+			if not solid.is_empty():
+				tops[s] = _most(solid)
 		var placed: Dictionary = {}
 		for pk: int in by_place:
 			placed[pk] = _most(by_place[pk])
-		var st: Dictionary = {"pieces": pieces, "placed": placed, "period": per, "cells": list.size()}
+		var st: Dictionary = {"pieces": pieces, "tops": tops, "placed": placed, "period": per, "cells": list.size()}
 		# a style looking the same as one before it (the same fill and the same top edge: Keen 6's metal floors
 		# that differ by a sign somewhere) is that one: its pieces are its
 		var same_as: int = -1
@@ -224,9 +233,15 @@ func piece(i: int, bits: int, x: int = 0, y: int = 0) -> int:
 	var per: Vector2i = st.period
 	var placed: Dictionary = st.placed
 	var pk: int = _place_key(bits, posmod(x, per.x), posmod(y, per.y))
-	if placed.has(pk):
-		return placed[pk]
-	var pieces: Dictionary = st.pieces
+	var selected: int = placed[pk] if placed.has(pk) else _nearest(st.pieces, bits)
+	# Exposed ledges must stop a falling player. A side-only Keen 2 wall or a
+	# Dreams end cap can otherwise leave a hole in the middle of solid ground.
+	if (bits & 1) == 0 and _parts.props(selected & 0xFFFF).n == 0 and not st.tops.is_empty():
+		return _nearest(st.tops, bits)
+	return selected
+
+
+static func _nearest(pieces: Dictionary, bits: int) -> int:
 	if pieces.has(bits):
 		return pieces[bits]
 	var best: int = int(pieces.get(255, -1))

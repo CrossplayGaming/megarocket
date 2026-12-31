@@ -2032,6 +2032,25 @@ func USL_DLSRect(ip: UserItem) -> Rect:
 	return r
 
 
+## Read into a temporary header so a failed load can't change the slot or
+## abort the game in progress. A short in-memory read does not set errno.
+func _us_load_slot(slot: int) -> bool:
+	if slot < 0 or slot >= MaxSaveGames or USL_LoadGame == &"":
+		return false
+	var file: BE_FILE_T = BE_Cross_open_rewritable_for_reading(USL_GiveSaveName(slot))
+	if not BE_Cross_IsFileValid(file):
+		return false
+	var header: US_SaveGame = US_SaveGame.new()
+	var ok: bool = _us_read_game_header(file, header) and _us_signature_ok(header) and call(USL_LoadGame, file)
+	BE_Cross_close(file)
+	if ok:
+		header.present = true    # DOS writes false on the first save into an empty slot
+		Games[slot] = header
+		loadedgame = true
+		Paused = true
+	return ok
+
+
 ## The load game custom routine.
 func USL_CtlDLButtonCustom(call_: int, i: int, n: int) -> bool:
 	var wr: WindowRec = WindowRec.new()
@@ -2049,37 +2068,14 @@ func USL_CtlDLButtonCustom(call_: int, i: int, n: int) -> bool:
 			if ip.sel & ui_Disabled:
 				return false
 
-			var filename: String = USL_GiveSaveName(n >> 1)
-
 			US_SaveWindow(wr)
 			US_CenterWindow(30, 3)
 			US_PrintCentered("Loading `" + _cstring(game.name) + "'")
 			VW_HideCursor()
 			VW_UpdateScreen()
 
-			var err: int = 0
-			var file: BE_FILE_T = BE_Cross_open_rewritable_for_reading(filename)
-			if BE_Cross_IsFileValid(file):
-				if _us_read_game_header(file, game):
-					if USL_LoadGame != &"":
-						if not call(USL_LoadGame, file):
-							err = errno
-							USL_HandleError(err)
-				else:
-					err = errno
-					USL_HandleError(err)
-				BE_Cross_close(file)
-			else:
-				err = errno
-				USL_HandleError(err)
-			if err:
-				abortgame = true
-			else:
-				loadedgame = true
-			game.present = true
-
-			if loadedgame:
-				Paused = true
+			if not _us_load_slot(n >> 1):
+				USL_HandleError(11)    # EINVFMT
 
 			VW_ShowCursor()
 			US_RestoreWindow(wr)
@@ -2105,6 +2101,7 @@ func USL_CtlDSButtonCustom(call_: int, i: int, n: int) -> bool:
 	fontcolor = F_BLACK
 
 	var r: Rect = USL_DLSRect(TheItems[i][n - 1])    # ip - 1
+	var old_name: PackedByteArray = game.name.duplicate()
 	ok = US_LineInput(px, py, game.name, _cstring(game.name) if game.present else null, true,
 			MaxGameName, r.lr.x - r.ul.x - 8)
 	if _cstring(game.name).length() == 0:
@@ -2128,17 +2125,15 @@ func USL_CtlDSButtonCustom(call_: int, i: int, n: int) -> bool:
 				if USL_SaveGame != &"":
 					ok = call(USL_SaveGame, file)
 				if not ok:
-					err = errno
-					USL_HandleError(err)
+					err = ENOMEM
 			else:
-				err = ENOMEM if errno == ENOENT else errno
-				USL_HandleError(err)
-			BE_Cross_close(file)
+				err = ENOMEM
+			if err == 0 and not BE_Cross_close(file):
+				err = ENOMEM
 		else:
-			err = ENOMEM if errno == ENOENT else errno
-			USL_HandleError(err)
+			err = ENOMEM
 		if err:
-			BE_Cross_remove(filename)
+			USL_HandleError(err)
 			ok = false
 
 		VW_ShowCursor()
@@ -2146,6 +2141,8 @@ func USL_CtlDSButtonCustom(call_: int, i: int, n: int) -> bool:
 		USL_DoHit(i - 1, 0)
 		VW_UpdateScreen()
 
+	if not ok:
+		game.name = old_name
 	if not game.present:
 		game.present = ok
 
@@ -2385,8 +2382,9 @@ func _shell_page_list(start: String) -> void:
 			continue
 		var row: Dictionary = rows[pos]
 		if act == 4 or act == 5:
-			if row.kind == "value" and str(row.key).begins_with("cheat:") and row.get("enabled", true):
-				_shell_cheat(row)
+			if row.kind == "value" and str(row.key).begins_with("cheat:"):
+				if row.get("enabled", true):
+					_shell_cheat(row)
 			elif row.kind == "value" and not str(row.key).begins_with("bind:"):
 				options.step(row.key, -1 if act == 4 else 1)
 			continue
@@ -2471,34 +2469,11 @@ func _shell_controls_list(device: String) -> void:
 ## greyed, and says so when chosen.
 func _shell_list_rows(page: String) -> Array:
 	if page.begins_with("levels:"):
-		var levels: Array = call(&"shell_levels")    # (DreamsGame's, down the chain)
-		var first: int = int(page.substr(7))
-		var rows: Array = []
-		for l: Array in levels.slice(first, first + 10):
-			rows.append({"key": "cheat:warp:%d" % l[0], "label": l[1], "kind": "action", "enabled": bool(call(&"shell_in_game")), "why": "Only During a Game"})
-		if first + 10 < levels.size():
-			rows.append({"key": "cheat:levels:%d" % (first + 10), "label": "More levels...", "kind": "page"})
-		rows.append({"key": "exit", "label": "Back", "kind": "action"})
-		return rows
+		return CheatsModel.level_rows(self, int(page.substr(7)))
 	if page == "codes":
-		var rows: Array = []
-		for c: Array in CheatsModel.CODES.get("dreams", []):
-			rows.append({"key": "cheat:info", "label": str(c[0]), "kind": "action", "desc": str(c[1])})
-		rows.append({"key": "exit", "label": "Back", "kind": "action"})
-		return rows
+		return CheatsModel.code_rows("dreams")
 	if page == "cheats":
-		var rows: Array = []
-		for r: Dictionary in CheatsModel.rows(self):
-			if r.kind == "toggle":
-				rows.append({"key": "cheat:" + r.key, "label": r.label, "kind": "value", "value": "On" if r.value else "Off", "enabled": r.enabled, "why": "Only During a Game"})
-			elif r.kind == "once":
-				rows.append({"key": "cheat:" + r.key, "label": r.label, "kind": "action", "enabled": r.enabled, "why": "Only During a Game"})
-			elif r.kind == "pick" and r.key == "level_select":
-				rows.append({"key": "cheat:levels:0", "label": r.label + "...", "kind": "page", "enabled": r.enabled, "why": "Only During a Game"})
-		if not (CheatsModel.CODES.get("dreams", []) as Array).is_empty():
-			rows.append({"key": "cheat:codes", "label": "Original codes...", "kind": "page"})
-		rows.append({"key": "exit", "label": "Back", "kind": "action"})
-		return rows
+		return CheatsModel.list_rows(self, "dreams")
 	return (options.page(page) as Array).filter(func(r: Dictionary) -> bool: return r.key != "pad_fixed")
 
 
@@ -2526,7 +2501,7 @@ func _shell_cheat(row: Dictionary) -> String:
 ## The list in the box: on an action's page its keys first, as a heading; the row chosen in the panel's
 ## red (its own highlight: the chosen button's frame, the help's second colour) with a red mark before it.
 ## A list longer than the box (the cheats') scrolls: its window of rows follows the cursor, and a red
-## mark at the box's top or bottom edge says there are more that way.
+## arrow at the box's top or bottom shows when there are more rows.
 var _shell_list_top: int = 0
 
 
@@ -2546,15 +2521,21 @@ func _shell_list_draw(rows: Array, pos: int, page: String) -> void:
 	if pos >= _shell_list_top + max_rows:
 		_shell_list_top = pos - max_rows + 1
 	_shell_list_top = clampi(_shell_list_top, 0, maxi(0, rows.size() - max_rows))
-	if _shell_list_top > 0:
-		VWB_Bar(SHELL_LIST_X + SHELL_LIST_W / 2 - 4, SHELL_LIST_Y - 1, 8, 2, 12)
-	if _shell_list_top + max_rows < rows.size():
-		VWB_Bar(SHELL_LIST_X + SHELL_LIST_W / 2 - 4, SHELL_LIST_Y + 13 * 8 - 5, 8, 2, 12)
+	# Fit the arrows in the gap between labels and values, clear of the first and last rows.
+	if _shell_list_top > 0 or _shell_list_top + max_rows < rows.size():
+		var x: int = SHELL_LIST_X + SHELL_LIST_W - 44
+		for i: int in range(4):
+			if _shell_list_top > 0:
+				VWB_Bar(x - i, SHELL_LIST_Y + i, 1 + 2 * i, 1, 12)
+			if _shell_list_top + max_rows < rows.size():
+				VWB_Bar(x - i, SHELL_LIST_Y + max_rows * SHELL_LIST_ROW - 1 - i, 1 + 2 * i, 1, 12)
 	for k: int in range(_shell_list_top, mini(rows.size(), _shell_list_top + max_rows)):
 		var r: Dictionary = rows[k]
 		if k == pos:
 			VWB_Bar(SHELL_LIST_X - 5, y + 1, 3, SHELL_LIST_ROW - 4, 12)    # (EGA light red)
-		fontcolor = F_SECONDCOLOR if k == pos else F_BLACK
+		# The EGA font XORs its mask into the white panel. Keep disabled rows dark grey,
+		# including the selected one (the red cursor still shows where you are).
+		fontcolor = (F_SECONDCOLOR if k == pos else F_BLACK) if r.get("enabled", true) else (WHITE ^ 8)
 		px = SHELL_LIST_X
 		py = y
 		call(USL_DrawString, str(r.label), -1)
@@ -2617,7 +2598,7 @@ func _shell_panel_setup() -> void:
 	for p: Array in [[0, 0], [2, 1], [3, 2], [4, 3], [5, 4], [1, 5]]:
 		var r: Array = CtlPanelR(p[1])
 		CtlPanels[p[0]].r = _us_rect(r[0], r[1], r[2], r[3])
-	CtlPanels[3].help = "Options: Controls, Display, Gameplay"
+	CtlPanels[3].help = "Options: Controls, Video, Sound, Game, Cheats"
 	CtlPanels[1].help = "Extras: Help, the Story, High Scores"
 	CtlPanels[3].key = sc_O
 	CtlPanels[1].key = sc_E
@@ -3477,24 +3458,11 @@ func load_user_files() -> void:
 
 ## A file the program has just written (or removed, with no bytes), kept in user_dir: beside the old
 ## one first, then swapped in, the old kept as .BAK until then.
-func _user_write(key: String, bytes: Variant) -> void:
+func _user_write(key: String, bytes: Variant) -> bool:
 	if user_dir == "" or key == "KDREAMS.CMP":
-		return
-	DirAccess.make_dir_recursive_absolute(user_dir)
+		return true
 	var path: String = user_dir.path_join(key)
-	if bytes == null:
-		DirAccess.remove_absolute(path)
-		return
-	var f: FileAccess = FileAccess.open(path + ".TMP", FileAccess.WRITE)
-	if f == null:
-		return
-	f.store_buffer(bytes)
-	f.close()
-	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(path + ".BAK")
-		DirAccess.rename_absolute(path, path + ".BAK")
-	DirAccess.rename_absolute(path + ".TMP", path)
-	DirAccess.remove_absolute(path + ".BAK")
+	return PlayerFile.erase(path) if bytes == null else PlayerFile.write(path, bytes)
 
 
 static func _new_textmem() -> PackedByteArray:
@@ -3536,8 +3504,7 @@ func _be_open(filename: String, writable: bool) -> BE_FILE_T:
 	f.name = key
 	f.writable = writable
 	if writable:
-		us_files[key] = f.data    # created (or truncated)
-		return f
+		return f    # Publish the new buffer only after close succeeds.
 	if not us_files.has(key):
 		errno = ENOENT
 		return null
@@ -3557,10 +3524,12 @@ func BE_Cross_open_rewritable_for_overwriting(filename: String) -> BE_FILE_T:
 	return _be_open(filename, true)
 
 
-func BE_Cross_close(fp: BE_FILE_T) -> void:
+func BE_Cross_close(fp: BE_FILE_T) -> bool:
 	if fp != null and fp.writable:
+		if not _user_write(fp.name, fp.data):
+			return false
 		us_files[fp.name] = fp.data
-		_user_write(fp.name, fp.data)
+	return true
 
 
 func BE_Cross_remove(filename: String) -> void:

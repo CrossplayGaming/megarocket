@@ -55,6 +55,11 @@ static GDExtensionPtrBuiltInMethod pba_size;
 static GDExtensionPtrBuiltInMethod pba_resize;
 static GDExtensionPtrConstructor pba_new;
 static GDExtensionPtrDestructor pba_free;
+static GDExtensionVariantFromTypeConstructorFunc variant_from_stereo;
+static GDExtensionInterfacePackedVector2ArrayOperatorIndex stereo_index;
+static GDExtensionPtrBuiltInMethod stereo_resize;
+static GDExtensionPtrConstructor stereo_new;
+static GDExtensionPtrDestructor stereo_free;
 
 static D2StringName name_class;
 static D2StringName name_parent;
@@ -294,6 +299,66 @@ static void compose_call(void *userdata, GDExtensionClassInstancePtr instance,
 	error->error = GDEXTENSION_CALL_OK;
 }
 
+/* Render an entire block of stereo frames in one call. Each command is a little-endian
+ * 16-bit frame offset, register and value. Keep source order for simultaneous writes.
+ * Standard Godot export templates use single-precision Vector2. */
+static int32_t clip16(int32_t x) {
+	return x > 32767 ? 32767 : x < -32768 ? -32768 : x;
+}
+
+static void audio_into(Opl2Chip *chip, GDExtensionConstTypePtr commands, int64_t frames,
+		int64_t music, int64_t effects, GDExtensionTypePtr out) {
+	if (frames < 1 || frames > 65536) return;
+	int64_t bytes = 0;
+	pba_size((GDExtensionTypePtr)commands, NULL, &bytes, 0);
+	if (bytes % 4 != 0) return;
+	const uint8_t *cmd = bytes ? pba_index_const(commands, 0) : NULL;
+	const GDExtensionConstTypePtr resize_args[] = { &frames };
+	int64_t err = 0;
+	stereo_resize(out, resize_args, &err, 1);
+	if (err) return;
+	float *dst = stereo_index(out, 0);
+	double m = music / (32768.0 * 1000000.0);
+	double e = effects / (32768.0 * 1000000.0);
+	for (int i = 0; i < frames; i++) {
+		while (bytes >= 4 && (cmd[0] | (cmd[1] << 8)) <= i) {
+			opl2_write(chip, cmd[2], cmd[3]);
+			cmd += 4;
+			bytes -= 4;
+		}
+		int32_t fx = 0;
+		int32_t mix = opl2_mix(chip, &fx);
+		float sample = (float)(music == effects ? clip16(mix) * m : clip16(mix - fx) * m + clip16(fx) * e);
+		dst[2 * i] = dst[2 * i + 1] = sample;
+	}
+}
+
+static void audio_ptrcall(void *userdata, GDExtensionClassInstancePtr instance, const GDExtensionConstTypePtr *args,
+		GDExtensionTypePtr ret) {
+	(void)userdata;
+	audio_into(instance, args[0], *(const int64_t *)args[1], *(const int64_t *)args[2], *(const int64_t *)args[3], ret);
+}
+
+static void audio_call(void *userdata, GDExtensionClassInstancePtr instance, const GDExtensionConstVariantPtr *args,
+		GDExtensionInt count, GDExtensionVariantPtr ret, GDExtensionCallError *error) {
+	(void)userdata;
+	if (count != 4) {
+		error->error = count < 4 ? GDEXTENSION_CALL_ERROR_TOO_FEW_ARGUMENTS : GDEXTENSION_CALL_ERROR_TOO_MANY_ARGUMENTS;
+		error->expected = 4;
+		return;
+	}
+	D2Bytes src, out;
+	int64_t params[3] = {0};
+	stereo_new(&out, NULL);
+	pba_from_variant(&src, (GDExtensionVariantPtr)args[0]);
+	for (int i = 0; i < 3; i++) int_from_variant(&params[i], (GDExtensionVariantPtr)args[i + 1]);
+	audio_into(instance, &src, params[0], params[1], params[2], &out);
+	variant_from_stereo(ret, &out);
+	pba_free(&src);
+	stereo_free(&out);
+	error->error = GDEXTENSION_CALL_OK;
+}
+
 /* --- registration ------------------------------------------------------ */
 
 static GDExtensionPropertyInfo int_property(D2StringName *name) {
@@ -351,8 +416,8 @@ static GDExtensionPropertyInfo pba_property(D2StringName *name) {
 	return info;
 }
 
-/* D2Blit's one method: a PackedByteArray and three ints in, a PackedByteArray out. */
-static void bind_blit(const char *method, GDExtensionClassMethodCall call, GDExtensionClassMethodPtrCall ptrcall,
+/* Shared signature for pixel conversion and audio blocks. */
+static void bind_block(D2StringName *owner, const char *method, GDExtensionClassMethodCall call, GDExtensionClassMethodPtrCall ptrcall,
 		const char *a0, const char *a1, const char *a2, const char *a3) {
 	D2StringName name_method;
 	D2StringName name_a0;
@@ -389,7 +454,8 @@ static void bind_blit(const char *method, GDExtensionClassMethodCall call, GDExt
 	info.arguments_metadata = metadata;
 	info.default_argument_count = 0;
 	info.default_arguments = NULL;
-	register_method(library, &name_blit, &info);
+	if (owner == &name_class) return_info.type = GDEXTENSION_VARIANT_TYPE_PACKED_VECTOR2_ARRAY;
+	register_method(library, owner, &info);
 }
 
 /* D2Blit's second method: four PackedByteArrays and seven ints in, a PackedByteArray out. */
@@ -503,7 +569,8 @@ static void initialize(void *userdata, GDExtensionInitializationLevel level) {
 	blit_info.class_userdata = NULL;
 	register_class(library, &name_blit, &name_parent, &blit_info);
 
-	bind_blit("planes", planes_call, planes_ptrcall, "src", "src_off", "pitch", "rows");
+	bind_block(&name_class, "render_block", audio_call, audio_ptrcall, "commands", "frames", "music", "effects");
+	bind_block(&name_blit, "planes", planes_call, planes_ptrcall, "src", "src_off", "pitch", "rows");
 	bind_compose("compose", compose_call, compose_ptrcall,
 			"p0", "p1", "p2", "p3", "display_start", "stride", "split", "pan", "compat", "y0", "y1");
 }
@@ -549,6 +616,8 @@ D2_EXPORT GDExtensionBool d2opl_init(GDExtensionInterfaceGetProcAddress get_proc
 	GDExtensionInterfaceVariantGetPtrDestructor get_dtor =
 			(GDExtensionInterfaceVariantGetPtrDestructor)get_proc("variant_get_ptr_destructor");
 	if (get_ctor != NULL && get_dtor != NULL) {
+		stereo_new = get_ctor(GDEXTENSION_VARIANT_TYPE_PACKED_VECTOR2_ARRAY, 0);
+		stereo_free = get_dtor(GDEXTENSION_VARIANT_TYPE_PACKED_VECTOR2_ARRAY);
 		pba_new = get_ctor(GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY, 0);
 		pba_free = get_dtor(GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY);
 	}
@@ -557,9 +626,13 @@ D2_EXPORT GDExtensionBool d2opl_init(GDExtensionInterfaceGetProcAddress get_proc
 		D2StringName name_resize;
 		string_name_new(&name_size, "size", 1);
 		string_name_new(&name_resize, "resize", 1);
+		stereo_resize = get_builtin(GDEXTENSION_VARIANT_TYPE_PACKED_VECTOR2_ARRAY, &name_resize, 848867239);
 		pba_size = get_builtin(GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY, &name_size, 3173160232);
 		pba_resize = get_builtin(GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY, &name_resize, 848867239);
 	}
+	variant_from_stereo = get_from(GDEXTENSION_VARIANT_TYPE_PACKED_VECTOR2_ARRAY);
+	stereo_index = (GDExtensionInterfacePackedVector2ArrayOperatorIndex)get_proc("packed_vector2_array_operator_index");
+	if (!variant_from_stereo || !stereo_index || !stereo_resize || !stereo_new || !stereo_free) return 0;
 	if (variant_from_pba == NULL || pba_from_variant == NULL || pba_index == NULL || pba_index_const == NULL
 			|| pba_size == NULL || pba_resize == NULL || pba_new == NULL || pba_free == NULL) {
 		return 0;

@@ -751,6 +751,9 @@ var SDL_t0Service_count: int = 1
 
 ## The shell's OPL emulator: called with (register, value) for each AdLib write. Not game state.
 var sd_alOutHook: Callable = Callable()
+## Optional host mixer. Supply the phrase at the original first tick. Priority,
+## completion and the timer continue to be driven by the game's sound service.
+var sd_phrase_hook: Callable = Callable()
 
 
 ## SDL_SoundFinished (a macro).
@@ -875,7 +878,10 @@ func SDL_ALSoundService() -> void:
 	if alSound != 0:
 		var s: int = _snd_byte(alSoundData, alSound)
 		alSound += 1
-		if s == 0:
+		if sd_phrase_hook.is_valid():
+			if alSound == 24:
+				sd_phrase_hook.call(alSoundData, vm.pit0_reload)
+		elif s == 0:
 			alOut(alFreqH + 0, 0)
 		else:
 			alOut(alFreqL + 0, s)
@@ -884,7 +890,8 @@ func SDL_ALSoundService() -> void:
 		alLengthLeft = u32(alLengthLeft - 1)
 		if alLengthLeft == 0:
 			alSound = 0
-			alOut(alFreqH + 0, 0)
+			if not sd_phrase_hook.is_valid():
+				alOut(alFreqH + 0, 0)
 			SDL_SoundFinished()
 
 

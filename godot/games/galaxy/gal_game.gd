@@ -310,15 +310,16 @@ func CK_MainBody(argv: PackedStringArray) -> int:
 	CK_Map_SetupFunctions()
 	CK_Misc_SetupFunctions()
 
-	# Set up all of the episode functions.
-	# Each episode is its own class here (GalKeen4/5/6): only this class's
-	# episode has its functions; the others' are stubs, skipped.
-	if _defined_after_decl(&"CK4_SetupFunctions"):
-		CK4_SetupFunctions()
-	if _defined_after_decl(&"CK5_SetupFunctions"):
-		CK5_SetupFunctions()
-	if _defined_after_decl(&"CK6_SetupFunctions"):
-		CK6_SetupFunctions()
+	# GalData and the episode subclass are selected together by the loader.
+	# Exported scripts may contain bytecode only. Never infer the episode
+	# from the presence of a function in a script's source text.
+	match data.ext:
+		"CK4":
+			CK4_SetupFunctions()
+		"CK5":
+			CK5_SetupFunctions()
+		"CK6":
+			CK6_SetupFunctions()
 
 	CK_VAR_Startup()
 
@@ -326,8 +327,8 @@ func CK_MainBody(argv: PackedStringArray) -> int:
 	CK_SetCurrentEpisode(ck_episodes[0])
 	var i: int = 0
 	while ck_episodes[i] != null:
-		var present: StringName = (ck_episodes[i] as CK_EpisodeDef).isPresent
-		if _defined_after_decl(present) and call(present):
+		var episode: CK_EpisodeDef = ck_episodes[i]
+		if episode.ext == data.ext and call(episode.isPresent):
 			CK_SetCurrentEpisode(ck_episodes[i])
 			ck_episodeFile = ck_currentEpisode.episodeFile
 			break
@@ -668,7 +669,7 @@ func _CK_ReadWord(fp: FS_File) -> int:
 
 
 ## static in ck_game.c. Stops at the first short read, as the C's chain of || does.
-func CK_LoadGameState(fp: FS_File, state: CK_GameState) -> bool:
+func CK_LoadGameState(fp: FS_File, state: CK_GameState, restore_platform: bool = true) -> bool:
 	var v: int = _CK_ReadWord(fp)
 	if v < 0:
 		return false
@@ -761,7 +762,8 @@ func CK_LoadGameState(fp: FS_File, state: CK_GameState) -> bool:
 
 	state.difficulty = difficultyInt
 	# TODO - platform should be a part of the game state
-	ck_keenState.platform = CK_ConvertObj16BitOffsetToPointer(platformObjOffset)
+	if restore_platform:
+		ck_keenState.platform = CK_ConvertObj16BitOffsetToPointer(platformObjOffset)
 	return true
 
 
@@ -803,6 +805,31 @@ func CK_SaveGame(fp: FS_File) -> bool:
 	return true
 
 
+const SaveLayout = preload("res://games/galaxy/save_layout.gd")
+
+
+func _valid_save(fp: FS_File) -> bool:
+	if fp == null or data == null or fp.pos < 0:
+		return false
+	var probe: FS_File = FS_File.new(fp.data, fp.pos)
+	var state: CK_GameState = CK_GameState.new()
+	if not CK_LoadGameState(probe, state, false):
+		return false
+	var level: int = state.currentLevel
+	if level < 0 or level >= state.levelsDone.size() or level > CK_INT("ck_maxLevel", 18) or not data.has_map(level):
+		return false
+	if state.difficulty < D_NotPlaying or state.difficulty > D_Hard:
+		return false
+	var map: Dictionary = CA_MapHeaders[level] if CA_MapHeaders.has(level) else data.load_map(level)
+	if map.is_empty():
+		return false
+	var first: int = SaveLayout.objects_start(fp.data, probe.pos, int(map.width) * int(map.height), CK_MAX_OBJECTS)
+	# CK_LoadObject word 14 is the DOS action offset. Losing Keen's action
+	# makes the next update try to remove the player and quit the game.
+	return first >= 0 and fp.data.decode_u16(first) == CT_Player \
+		and CK_LookupActionFrom16BitOffset(fp.data.decode_u16(first + 28)) != null
+
+
 func CK_LoadGame(fp: FS_File, fromMenu: bool) -> bool:
 	var cmplen: int = 0
 	var bufsize: int = 0
@@ -811,7 +838,7 @@ func CK_LoadGame(fp: FS_File, fromMenu: bool) -> bool:
 	var objnext: CK_object = null
 	var moreObj: CK_object = null
 
-	if not CK_LoadGameState(fp, ck_gameState):
+	if not _valid_save(fp) or not CK_LoadGameState(fp, ck_gameState):
 		return false
 
 	if ck_currentEpisode_ep == EP_CK5:

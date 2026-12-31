@@ -518,6 +518,12 @@ var _frame_rgb_mixed: PackedByteArray = PackedByteArray()
 var _band_keys: Dictionary = {}    # y0 -> [state, plane0 bytes, plane1, plane2, plane3]
 
 
+## D2Blit extends Object, so dropping this RefCounted owner alone cannot release it.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and is_instance_valid(blit):
+		blit.free()
+
+
 func _band_unchanged(y0: int, y1: int) -> bool:
 	if video_mode != MODE_EGA or frame_pixels.size() != WIDTH * HEIGHT:
 		_band_keys.clear()

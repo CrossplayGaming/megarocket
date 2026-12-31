@@ -20,7 +20,7 @@ signal built(kind: String)
 
 ## The tools the bar and Tab / X step through (MAKER-10: the old ground brush is off the bar, the ground
 ## styles in the palette doing its work; it remains for set_tool("brush"))
-const TOOLS: Array = ["paint", "pick", "erase", "rect", "link", "start"]
+const TOOLS: Array = ["paint", "pick", "erase", "rect", "link", "start", "pan"]
 const ZOOMS: Array = [0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0]
 
 var model: MakerModel = null
@@ -32,6 +32,9 @@ var tool: String = "paint"
 var zoom: float = 2.0
 var scroll: Vector2 = Vector2.ZERO    # the view's top-left, in level pixels
 var cursor: Vector2i = Vector2i.ZERO
+## Optional first project. A screen hint only, never a cell in the level.
+const LEDGE_WIDTH: int = 4
+var lesson: Vector2i = Vector2i(-1, -1)
 ## The rectangle tool's first corner (-1, -1 when none)
 var anchor: Vector2i = Vector2i(-1, -1)
 var _painting: bool = false
@@ -43,6 +46,11 @@ const FX_MAX: int = 160
 const POP_MS: float = 220.0
 const PUFF_MS: float = 300.0
 var _panning: bool = false
+var _links: Dictionary = {}
+var _links_level: KeenLevel = null
+var _previous_zoom: float = 0.0
+var _previous_scroll: Vector2 = Vector2.ZERO
+var _previous_cursor: Vector2i = Vector2i.ZERO
 
 
 func _init() -> void:
@@ -50,6 +58,25 @@ func _init() -> void:
 	focus_mode = Control.FOCUS_ALL
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	resized.connect(_resized)
+
+
+func _resized() -> void:
+	if in_overview():
+		zoom_whole()
+	else:
+		_clamp()
+	queue_redraw()
+
+
+## A link can cross the whole view even with both endpoints offscreen. Index the sources
+## once per level, then only recheck cells changed by a stroke, undo or redo.
+func _update_link(c: Vector2i) -> void:
+	var to: Vector2i = parts.link_target(model.level, c.x, c.y)
+	if to.x >= 0:
+		_links[c] = to
+	else:
+		_links.erase(c)
 
 
 func cell_at(p: Vector2) -> Vector2i:
@@ -60,6 +87,17 @@ func cell_at(p: Vector2) -> Vector2i:
 func _cell_rect(c: Vector2i) -> Rect2:
 	var t: float = 16.0 * zoom
 	return Rect2(((Vector2(c * 16) - scroll) * zoom).round(), Vector2(t, t))
+
+
+func lesson_filled(i: int) -> bool:
+	return parts.is_ground(model.level.get_word(parts.tile_plane(), lesson.x + i, lesson.y))
+
+
+func show_lesson() -> bool:
+	if lesson.x < 0 or tool != "paint" or not terrain() or zoom < 1.0 or in_overview():
+		return false
+	var span: Rect2 = _cell_rect(lesson).merge(_cell_rect(lesson + Vector2i(LEDGE_WIDTH - 1, 0)))
+	return Rect2(Vector2.ZERO, size).encloses(span)
 
 
 func _draw() -> void:
@@ -93,7 +131,7 @@ func _draw() -> void:
 			if v == 0:
 				continue
 			var r: Rect2 = _cell_rect(Vector2i(x, y))
-			var start: bool = v in MakerModel.START_MARKERS[model.engine]
+			var start: bool = model.is_start(v)
 			var n: String = "K" if start else (parts.marker_name(v) if parts != null else "")
 			var colour: Color = MegaTheme.ega(14) if start else (MegaTheme.ega(12) if parts.use_of(mplane, v) == MakerParts.ENEMIES else MegaTheme.ega(10))
 			var tex: Texture2D = tiles.marker_texture(v) if n != "" else null
@@ -115,15 +153,18 @@ func _draw() -> void:
 	# Keen 4-6's links as lines: a switch to its platform or bridge, a gem holder to its door, a door to
 	# its exit (the info plane's (x << 8) | y at the linking tile)
 	if model.engine == KeenLevel.GALAXY:
-		for y: int in range(l.height):
-			for x: int in range(l.width):
-				var to: Vector2i = parts.link_target(l, x, y)
-				if to.x >= 0:
-					var a: Vector2 = _cell_rect(Vector2i(x, y)).get_center()
-					var b: Vector2 = _cell_rect(to).get_center()
-					draw_line(a, b, MegaTheme.ega(13), maxf(1.0, zoom))
-					draw_rect(_cell_rect(to).grow(-2), MegaTheme.ega(13), false, 1.0)
-					draw_circle(a, maxf(2.0, 3.0 * zoom), MegaTheme.ega(13))
+		if _links_level != l:
+			_links_level = l
+			_links.clear()
+			for i: int in range(l.planes[2].size()):
+				if l.planes[2][i] != 0:
+					_update_link(Vector2i(i % l.width, i / l.width))
+		for source: Vector2i in _links:
+			var a: Vector2 = _cell_rect(source).get_center()
+			var target: Rect2 = _cell_rect(_links[source])
+			draw_line(a, target.get_center(), MegaTheme.ega(13), maxf(1.0, zoom))
+			draw_rect(target.grow(-minf(2.0, target.size.x / 4)), MegaTheme.ega(13), false, 1.0)
+			draw_circle(a, maxf(2.0, 3.0 * zoom), MegaTheme.ega(13))
 	if anchor.x >= 0 and tool == "link":
 		draw_line(_cell_rect(anchor).get_center(), _cell_rect(cursor).get_center(), MegaTheme.ega(15), maxf(1.0, zoom))
 	var t: float = 16.0 * zoom
@@ -136,10 +177,24 @@ func _draw() -> void:
 		c.a = 0.15 + 0.75 * float(i) / float(maxi(1, n))
 		draw_rect(Rect2(p - Vector2(2, 2), Vector2(4, 4)), c)
 	_draw_fx()
+	if show_lesson():
+		# Keep unfilled marks visible for builders who tap one cell at a time.
+		for i: int in range(LEDGE_WIDTH):
+			if lesson_filled(i):
+				continue
+			var guide: Rect2 = _cell_rect(lesson + Vector2i(i, 0)).grow(-zoom)
+			for side: int in [0, 1]:
+				for other: int in [0, 1]:
+					var pt: Vector2 = guide.position + guide.size * Vector2(side, other)
+					var leg: Vector2 = Vector2(1 - 2 * side, 1 - 2 * other) * zoom * 4
+					var corner: PackedVector2Array = PackedVector2Array([pt + Vector2(leg.x, 0), pt, pt + Vector2(0, leg.y)])
+					draw_polyline(corner, MegaTheme.ega(0), zoom * 2)
+					draw_polyline(corner, MegaTheme.ega(14), zoom)
 	# the rectangle being filled, and the cursor with the part it places
 	if anchor.x >= 0 and tool == "rect":
 		var a: Rect2 = _cell_rect(Vector2i(mini(anchor.x, cursor.x), mini(anchor.y, cursor.y)))
 		var b: Rect2 = _cell_rect(Vector2i(maxi(anchor.x, cursor.x), maxi(anchor.y, cursor.y)))
+		draw_rect(a.merge(b), Color(0.3, 1, 1, 0.16))
 		draw_rect(a.merge(b), MegaTheme.ega(11), false, 2.0)
 	if l.in_bounds(cursor.x, cursor.y):
 		var r: Rect2 = _cell_rect(cursor)
@@ -185,11 +240,22 @@ func _draw() -> void:
 					draw_texture_rect(tex, _cell_rect(sc[0]), false, Color(1, 1, 1, 0.6))
 				box = box.merge(_cell_rect(sc[0]))
 			draw_rect(box, MegaTheme.ega(11), false, 1.0)
-		elif tool == "paint" and plane != mplane:
+		elif tool == "start" or (tool == "paint" and plane == mplane):
+			var marker: int = MakerModel.START_MARKERS[model.engine][0] if tool == "start" else value
+			var tex: Texture2D = tiles.marker_texture(marker)
+			if tex != null:
+				var s: Vector2 = tex.get_size() * zoom
+				var at: Vector2 = r.position if model.engine == KeenLevel.VORTICONS else Vector2(r.position.x, r.end.y - s.y)
+				draw_texture_rect(tex, Rect2(at.round(), s), false, Color(1, 1, 1, 0.62))
+		elif tool == "paint":
 			var tex: Texture2D = tiles.texture(plane, value)
 			if tex != null:
 				draw_texture_rect(tex, r, false, Color(1, 1, 1, 0.6))
-		draw_rect(r, MegaTheme.ega(15), false, 2.0)
+		elif tool == "erase":
+			draw_rect(r, Color(1, 0.1, 0.1, 0.35))
+			draw_line(r.position, r.end, MegaTheme.ega(12), 2)
+			draw_line(Vector2(r.end.x, r.position.y), Vector2(r.position.x, r.end.y), MegaTheme.ega(12), 2)
+		draw_rect(r, MegaTheme.ega(14 if tool == "start" else 15), false, 2.0)
 		draw_rect(r.grow(2), Color(0, 0, 0, 0.8), false, 1.0)
 
 
@@ -206,7 +272,7 @@ func _marker(r: Rect2, text: String, colour: Color, font: Font, label: bool) -> 
 
 ## The tool used at the cursor (the pad's A, Enter): paint, pick, erase, a rectangle's corner, the start.
 ## `drag` is a held button moving on (painting goes on, nothing else repeats).
-func act_at(c: Vector2i, drag: bool = false) -> void:
+func act_at(c: Vector2i, drag: bool = false, batch: bool = false) -> void:
 	if model == null or model.level == null:
 		return
 	if not model.level.in_bounds(c.x, c.y):
@@ -214,16 +280,18 @@ func act_at(c: Vector2i, drag: bool = false) -> void:
 			refused.emit(model.refusal(plane, c.x, c.y, value))
 		return
 	match tool:
+		"paint" when swimming_start():
+			if not drag:
+				model.place_start(c.x, c.y, null, "swim")
 		"paint" when plane == MakerObjects.PLANE and terrain():
 			# a ground style paints like the ground brush, in its own material
 			if not drag:
 				model.begin_stroke()
 			model.terrain_at(value, c.x, c.y, true)
-		"erase" when model.terrain != null and model.parts.is_ground(model.level.get_word(model.parts.tile_plane(), c.x, c.y)) and plane != model.parts.marker_plane():
-			# MAKER-06: ground taken out, the edges round it made right again
+		"erase":
 			if not drag:
 				model.begin_stroke()
-			model.terrain_at(-1, c.x, c.y, false)
+			_erase_at(c)
 		"paint" when plane == MakerObjects.PLANE and backdrop():
 			# a backdrop paints like a brush, its pattern lined up with the level
 			if not drag:
@@ -242,16 +310,14 @@ func act_at(c: Vector2i, drag: bool = false) -> void:
 				else:
 					model.place_stretch(value, anchor, c)
 				anchor = Vector2i(-1, -1)
-		"erase" when not drag and _erase_object(c):
-			pass
-		"paint", "erase":
+		"paint":
 			if not drag:
 				model.begin_stroke()
-			var why: String = model.refusal(plane, c.x, c.y, value) if tool == "paint" else ""
+			var why: String = model.refusal(plane, c.x, c.y, value)
 			if why != "":
 				refused.emit(why)
 				return
-			model.paint(plane, c.x, c.y, value if tool == "paint" else erase_value())
+			model.paint(plane, c.x, c.y, value)
 		"brush", "unbrush":
 			if not drag:
 				model.begin_stroke()
@@ -270,8 +336,10 @@ func act_at(c: Vector2i, drag: bool = false) -> void:
 				else:
 					anchor = c
 			else:
-				model.link(anchor, c)
-				anchor = Vector2i(-1, -1)
+				if model.link(anchor, c):
+					anchor = Vector2i(-1, -1)
+				else:
+					refused.emit("Pick another target. This cell can't hold the link.")
 		"rect":
 			if drag:
 				return
@@ -292,7 +360,13 @@ func act_at(c: Vector2i, drag: bool = false) -> void:
 				anchor = Vector2i(-1, -1)
 		"start":
 			if not drag:
-				model.place_start(c.x, c.y)
+				model.place_start(c.x, c.y, null, "walk")
+		"pan":
+			if not drag:
+				scroll = Vector2(c * 16) + Vector2(8, 8) - size / 2.0 / zoom
+				_clamp()
+	if batch:
+		return
 	_take_fx()
 	changed.emit()
 	queue_redraw()
@@ -306,6 +380,8 @@ func _box_refusal(a: Vector2i, b: Vector2i) -> String:
 	var more: int = 0
 	for y: int in range(mini(a.y, b.y), maxi(a.y, b.y) + 1):
 		for x: int in range(mini(a.x, b.x), maxi(a.x, b.x) + 1):
+			if model.is_start(model.level.get_word(plane, x, y)):
+				return "Move Keen's start outside the box first."
 			if parts.marker_name(model.level.get_word(plane, x, y)) == "":
 				more += 1
 	if model.objects() + more > MakerModel.OBJECT_LIMIT[model.engine]:
@@ -325,6 +401,10 @@ func _take_fx() -> void:
 	var undone: bool = model.recent_undo
 	model.recent = []
 	model.recent_undo = false
+	if _links_level == model.level and model.engine == KeenLevel.GALAXY:
+		for e: Array in changes:
+			if e[0] == 2 or (e[0] == 1 and model.level.get_word(2, e[1], e[2]) != 0):
+				_update_link(Vector2i(e[1], e[2]))
 	built.emit(_kind_of(changes, undone))
 	if changes.size() > FX_MAX:
 		var lo: Vector2i = Vector2i(changes[0][1], changes[0][2])
@@ -436,6 +516,10 @@ func dragged() -> bool:
 	return stretching() or sloping()
 
 
+func swimming_start() -> bool:
+	return model.game_id == "keen4" and plane == parts.marker_plane() and value == MakerModel.SCUBA
+
+
 ## MAKER-06: a ground style is chosen (painted like a brush; the box fills with it)
 func terrain() -> bool:
 	return plane == MakerObjects.PLANE and model != null and model.kit != null \
@@ -448,22 +532,27 @@ func backdrop() -> bool:
 		and value >= 0 and value < model.kit.objects.size() and model.kit.objects[value].has("backdrop")
 
 
-## MAKER-04: the eraser takes a whole object at once (the foreground's first, then the background's); false
-## when the cell holds none, so it erases the one tile as before.
-func _erase_object(c: Vector2i) -> bool:
-	var planes: Array = [0] if model.engine == KeenLevel.VORTICONS else [1, 0]
-	if plane >= 0 and plane != model.parts.marker_plane() and planes.has(plane):
-		planes = [plane]
-	for p: int in planes:
-		if model.erase_object_at(p, c.x, c.y) > 0:
-			return true
-	return false
-
-
-func erase_value() -> int:
-	if model.engine == KeenLevel.VORTICONS and plane == 0:
-		return int(model.tile_defaults.get("background", 0))
-	return 0
+## Erase what is visible, independent of which part happened to be last in the palette.
+## MakerObjects.PLANE is a palette id, never a writable layer of a level.
+func _erase_at(c: Vector2i) -> void:
+	var l: KeenLevel = model.level
+	var mp: int = parts.marker_plane()
+	var marker: int = l.get_word(mp, c.x, c.y)
+	if model.is_start(marker):
+		refused.emit("Choose Start to move his start.")
+		return
+	if marker != 0 and parts.marker_name(marker) != "":
+		model.paint(mp, c.x, c.y, 0)
+		return
+	var tp: int = parts.tile_plane()
+	var p: int = tp if l.get_word(tp, c.x, c.y) != 0 else 0
+	if model.terrain != null and parts.is_ground(l.get_word(tp, c.x, c.y)):
+		model.terrain_at(-1, c.x, c.y, false)
+		return
+	if parts.link_target(l, c.x, c.y).x >= 0:
+		model.paint(mp, c.x, c.y, 0)
+	if model.erase_object_at(p, c.x, c.y, true) == 0:
+		model.paint(p, c.x, c.y, 0 if p == 1 else int(model.tile_defaults.get("background", 0)))
 
 
 ## The part at a cell becomes the one painted: the marker if there is one, else the foreground's tile
@@ -472,7 +561,7 @@ func pick_at(c: Vector2i) -> void:
 	var l: KeenLevel = model.level
 	var mplane: int = MakerModel.START_PLANE[model.engine]
 	var p: int = 0
-	if l.get_word(mplane, c.x, c.y) != 0:
+	if l.get_word(mplane, c.x, c.y) != 0 and parts.link_target(l, c.x, c.y).x < 0:
 		p = mplane
 	elif model.engine != KeenLevel.VORTICONS and l.get_word(1, c.x, c.y) != 0:
 		p = 1
@@ -522,6 +611,25 @@ func _follow() -> void:
 	_clamp()
 
 
+## Godot can coalesce several moves into one. Fill the gaps without creating extra
+## undo steps, redrawing the palette per cell or skipping the release position.
+func _drag_to(c: Vector2i) -> void:
+	var d: Vector2i = c - cursor
+	var steps: int = maxi(absi(d.x), absi(d.y))
+	for i: int in range(1, steps + 1):
+		act_at(cursor + Vector2i((Vector2(d) * (float(i) / steps)).round()), true, true)
+	cursor = c
+	_take_fx()
+	changed.emit()
+
+
+func stop_drag() -> void:
+	_painting = false
+	_panning = false
+	if model != null:
+		model.end_stroke()
+
+
 func _gui_input(event: InputEvent) -> void:
 	if model == null or model.level == null:
 		return
@@ -531,27 +639,39 @@ func _gui_input(event: InputEvent) -> void:
 		var c: Vector2i = cell_at(b.position)
 		match b.button_index:
 			MOUSE_BUTTON_LEFT:
-				if b.pressed:
+				if tool == "pan":
+					_panning = b.pressed
+				elif b.pressed and model.level.in_bounds(c.x, c.y):
 					cursor = c
 					_painting = tool in ["paint", "erase", "brush"] and not dragged() and not (tool == "paint" and plane == MakerObjects.PLANE and not backdrop() and not terrain())
 					if tool == "rect" or dragged():
 						anchor = c
+						hovered.emit(c)
 					else:
 						act_at(c)
-				else:
+				elif not b.pressed:
 					if (tool == "rect" or dragged()) and anchor.x >= 0:
-						act_at(c)
+						if model.level.in_bounds(c.x, c.y):
+							cursor = c
+							act_at(c)
+						else:
+							anchor = Vector2i(-1, -1)
+					elif _painting and cursor != c and model.level.in_bounds(c.x, c.y):
+						_drag_to(c)
 					_painting = false
 					act_end()
 				queue_redraw()
 			MOUSE_BUTTON_RIGHT:
 				if b.pressed and model.level.in_bounds(c.x, c.y):
+					cursor = c
+					anchor = Vector2i(-1, -1)
 					pick_at(c)
 			MOUSE_BUTTON_MIDDLE:
 				_panning = b.pressed
 			MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN:
 				if b.pressed:
 					zoom_step(1 if b.button_index == MOUSE_BUTTON_WHEEL_UP else -1, b.position)
+					hovered.emit(cursor)
 		accept_event()
 	elif event is InputEventMouseMotion:
 		var m: InputEventMouseMotion = event
@@ -561,10 +681,11 @@ func _gui_input(event: InputEvent) -> void:
 			queue_redraw()
 		var c: Vector2i = cell_at(m.position)
 		if c != cursor and model.level.in_bounds(c.x, c.y):
-			cursor = c
-			hovered.emit(c)
 			if _painting:
-				act_at(c, true)
+				_drag_to(c)
+			else:
+				cursor = c
+				hovered.emit(c)
 			queue_redraw()
 
 
@@ -578,6 +699,7 @@ func zoom_step(dir: int, p: Vector2 = Vector2(-1, -1)) -> void:
 
 
 func set_zoom(z: float, p: Vector2 = Vector2(-1, -1)) -> void:
+	_previous_zoom = 0.0
 	if p.x < 0:
 		p = size / 2.0
 	var before: Vector2 = p / zoom + scroll
@@ -587,10 +709,33 @@ func set_zoom(z: float, p: Vector2 = Vector2(-1, -1)) -> void:
 	queue_redraw()
 
 
-## The whole level in view (zoom out), or back to the zoom it had.
-func zoom_whole() -> void:
-	if model == null or model.level == null or size.x <= 0:
+## Keep the zoom and location before an overview, including on a large display
+## where fitting the whole map may still give more than one screen pixel per pixel.
+func in_overview() -> bool:
+	return _previous_zoom > 0.0
+
+
+func toggle_overview() -> void:
+	if not in_overview():
+		zoom_whole()
 		return
+	zoom = _previous_zoom
+	scroll = _previous_scroll
+	_previous_zoom = 0.0
+	if cursor != _previous_cursor:
+		_follow()
+	else:
+		_clamp()
+	queue_redraw()
+
+
+func zoom_whole() -> void:
+	if model == null or model.level == null or size.x <= 0 or size.y <= 0:
+		return
+	if not in_overview():
+		_previous_zoom = zoom
+		_previous_cursor = cursor
+		_previous_scroll = scroll
 	var fit: float = minf(size.x / (model.level.width * 16.0), size.y / (model.level.height * 16.0))
 	zoom = fit
 	scroll = Vector2(model.level.width, model.level.height) * 8.0 - size / zoom / 2.0

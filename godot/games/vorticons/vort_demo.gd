@@ -40,8 +40,8 @@ func DemoLoop() -> void:
 	endtextPtr = PrepareText(data.end_text)
 	previewsPtr = PrepareText(data.previews_text)
 	canSave = false
-	var bytes: PackedByteArray = FileAccess.get_file_as_bytes(_scores_path()) if save_dir != "" and FileAccess.file_exists(_scores_path()) else PackedByteArray()
-	if bytes.is_empty():
+	var bytes: PackedByteArray = PlayerFile.read(_scores_path()) if save_dir != "" else PackedByteArray()
+	if not highscores.from_bytes(bytes):
 		for i: int in range(7):
 			highscores.scores[i] = 100
 			highscores._unused[i] = 0
@@ -51,9 +51,8 @@ func DemoLoop() -> void:
 			highscores.gotBattery[i] = 0
 			highscores.gotVacuum[i] = 0
 			highscores.gotEverclear[i] = 0
-		_save_scores()
-	else:
-		highscores.from_bytes(bytes)
+		if bytes.is_empty():
+			_save_scores()
 	cost("demoloop_load")    # the four text files, PrepareText and the score file
 	FadeOut()   # fade out the "one moment" pic
 	while not exited:
@@ -69,11 +68,7 @@ func DemoLoop() -> void:
 func _save_scores() -> void:
 	if save_dir == "":
 		return
-	DirAccess.make_dir_recursive_absolute(save_dir)
-	var f: FileAccess = FileAccess.open(_scores_path(), FileAccess.WRITE)
-	if f != null:
-		f.store_buffer(highscores.to_bytes())
-		f.close()
+	PlayerFile.write(_scores_path(), highscores.to_bytes())
 
 
 # -------------------------------------------------------------- world map

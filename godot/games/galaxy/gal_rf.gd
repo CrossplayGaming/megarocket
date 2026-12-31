@@ -549,19 +549,19 @@ func RF_ReplaceTiles(tiles: PackedInt32Array, tiles_off: int, plane: int, dstX: 
 func RFL_RenderForeTiles() -> void:
 	var scrollXtile: int = RF_UnitToTile(rf_scrollXUnit)
 	var scrollYtile: int = RF_UnitToTile(rf_scrollYUnit)
-	for stx: int in range(scrollXtile, scrollXtile + RF_BUFFER_WIDTH_TILES):
-		for sty: int in range(scrollYtile, scrollYtile + RF_BUFFER_HEIGHT_TILES):
-			var tile: int = CA_TileAtPos(stx, sty, 1)
-			var bufferX: int = stx - scrollXtile
-			var bufferY: int = sty - scrollYtile
-			if RFL_IsBlockDirty(bufferX, bufferY, -1) != 3:
+	# Only tiles a sprite overlapped can cover it. Visit them in the original column order.
+	var dirty: PackedByteArray = rf_dirtyBlocks[VL_GetActiveBuffer()]
+	for x: int in range(RF_BUFFER_WIDTH_TILES):
+		for y: int in range(RF_BUFFER_HEIGHT_TILES):
+			if dirty[(rf_dirtyBufferOffset + y * RF_BUFFER_WIDTH_TILES + x) % RF_BUFFER_SIZE] != 3:
 				continue
+			var tile: int = CA_TileAtPos(scrollXtile + x, scrollYtile + y, 1)
 			if tile == 0:
 				continue
 			if (TI_ForeMisc(tile) & 0x80) == 0:
 				continue
 			VL_MaskedBlitToScreen(CA_GetGrChunk(int(ca_gfxInfoE.offTiles16m), tile, "Tile16m", true), 0,
-				RF_TileToPixel(stx - scrollXtile), RF_TileToPixel(sty - scrollYtile), 16, 16)
+				RF_TileToPixel(x), RF_TileToPixel(y), 16, 16)
 
 
 ## A new row of tiles at the bottom (dir) or the top.
@@ -923,11 +923,15 @@ func RFL_DrawSpriteList() -> void:
 
 
 func RFL_UpdateTiles() -> void:
+	# The dirty map is a ring. Keep the same row order and charge the same block copies.
+	var dirty: PackedByteArray = rf_dirtyBlocks[VL_GetActiveBuffer()]
+	var index: int = posmod(rf_dirtyBufferOffset, RF_BUFFER_SIZE)
 	for y: int in range(RF_BUFFER_HEIGHT_TILES):
 		for x: int in range(RF_BUFFER_WIDTH_TILES):
-			if RFL_IsBlockDirty(x, y, -1) == 1:
+			if dirty[index] == 1:
 				VL_SurfaceToScreen(rf_tileBuffer, x * 16, y * 16, x * 16, y * 16, 16, 16)
 				cost("blockcopy")    # TIME-G
+			index = (index + 1) % RF_BUFFER_SIZE
 
 
 func RF_Refresh() -> void:
@@ -936,9 +940,7 @@ func RF_Refresh() -> void:
 	RFL_ProcessSpriteErasers()
 	RFL_DrawSpriteList()
 	# no block is dirty on this page once the frame is drawn
-	for y: int in range(RF_BUFFER_HEIGHT_TILES):
-		for x: int in range(RF_BUFFER_WIDTH_TILES):
-			RFL_MarkBlockDirty(x, y, 0, VL_GetActiveBuffer())
+	rf_dirtyBlocks[VL_GetActiveBuffer()].fill(0)
 	var func_name: StringName = rf_drawFunc
 	if rf_drawFunc != &"":
 		call(rf_drawFunc)
@@ -974,15 +976,19 @@ func _capture_draw_list(func_name: StringName) -> void:
 	fg.resize(gw * gh)
 	var mw: int = rf_mapWidthTiles
 	var mh: int = rf_mapHeightTiles
-	for ty: int in range(gh):
-		for tx: int in range(gw):
-			var x: int = gx + tx
-			var y: int = gy + ty
-			if x >= 0 and x < mw and y >= 0 and y < mh:
-				bg[ty * gw + tx] = CA_TileAtPos(x, y, 0)
-				fg[ty * gw + tx] = CA_TileAtPos(x, y, 1)
-			else:
-				bg[ty * gw + tx] = -1
+	# Clip once, then copy from the two packed planes. The view's off-map border is
+	# always -1/0, independent of what CA_TileAtPos emulates for an out-of-range read.
+	var map_bg: PackedInt32Array = CA_mapPlanes[0]
+	var map_fg: PackedInt32Array = CA_mapPlanes[1]
+	var x0: int = maxi(gx, 0)
+	var x1: int = mini(gx + gw, mw)
+	bg.fill(-1)
+	for y: int in range(maxi(gy, 0), mini(gy + gh, mh)):
+		var src: int = y * mw
+		var dst: int = (y - gy) * gw - gx
+		for x: int in range(x0, x1):
+			bg[dst + x] = map_bg[src + x]
+			fg[dst + x] = map_fg[src + x]
 	var sprites: Array = []
 	for z: int in range(RF_NUM_SPRITE_Z_LAYERS):
 		var sde: RF_SpriteDrawEntry = rf_firstSpriteTableEntry[z]

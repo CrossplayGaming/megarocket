@@ -42,6 +42,9 @@ func _init() -> void:
 	t.ok("Level select's Level 3 was entered from the world map (level %s)" % w.get("warped", "none"), w.get("warped", 0) == 3)
 	t.ok("in the game God mode and Infinite ammo went on (%s)" % [w.get("game", {})],
 		w.get("game", {}).get("god", false) and w.game.get("ammo", false) and w.game.get("playing", false))
+	t.ok("Cheats fits its Back row and the selected hint inside the window", w.get("fits", false))
+	t.ok("Skip is disabled on the map and says why", w.get("skip_disabled", false))
+	t.ok("The original G+O+D switches the menu's God mode back off", w.get("god_code", false))
 	var fx: Dictionary = _effects(root, game, out + "_fx")
 	print("  %s: god at the level's start %s; shot cost %d off / %d on; %d creatures, %d moved without freeze, %d with; sank %d px; level ended %s" % [
 		game, fx.get("god_at_start", false), fx.get("cost_off", -1), fx.get("cost_on", -1), fx.get("frozen", 0),
@@ -58,7 +61,7 @@ func _init() -> void:
 	t.ok("the original's C+T+Space still works (%s)" % [fx.get("ctspace", {})], fx.get("ctspace", {}).get("ammo", 0) == 100
 		and fx.get("ctspace", {}).get("pogo", false) and fx.get("ctspace", {}).get("keys", []).all(func(k: bool) -> bool: return k))
 	var g0: VortScreens = VortKeen1.new()
-	var codes: Array = g0._options_code_rows().filter(func(r: Dictionary) -> bool: return r.key != "exit").map(func(r: Dictionary) -> String: return r.label)
+	var codes: Array = g0._options_rows("codes").filter(func(r: Dictionary) -> bool: return r.key != "exit").map(func(r: Dictionary) -> String: return r.label)
 	t.ok("the Cheats page's Original codes lists the originals' codes (%s)" % [codes], codes == ["G+O+D", "C+T+Space"])
 	DirAccess.remove_absolute(cfg)
 	t.finish(self)
@@ -111,7 +114,7 @@ func _walk(root: String, game: String, out: String, model: OptionsModel) -> Dict
 		# closes and the world map enters level 3
 		[46.0, KEY_DOWN], [47.0, KEY_DOWN], [48.0, KEY_DOWN], [49.0, KEY_DOWN], [50.0, KEY_DOWN], [51.0, KEY_DOWN],
 		[52.0, KEY_DOWN], [53.0, KEY_DOWN], [54.0, KEY_DOWN], [54.5, KEY_DOWN], [55.0, KEY_ENTER], [56.5, KEY_DOWN], [57.5, KEY_DOWN],
-		[58.5, KEY_ENTER]]
+		[58.5, KEY_ENTER], [61.5, 0x22], [61.5, 0x18], [61.5, 0x20], [63.0, KEY_ENTER]]
 	for k: Array in script:
 		vm.add_key_after("intro", k[0], k[1], 0.2)
 	var r: Dictionary = {}
@@ -124,14 +127,24 @@ func _walk(root: String, game: String, out: String, model: OptionsModel) -> Dict
 			r["title"] = {"seen": true, "god": g.cheat_god}
 		if at > 45.5 and not r.has("game"):
 			r["game"] = {"god": g.cheat_god, "ammo": g.cheat_infiniteAmmo, "playing": g.shell_in_game()}
+			var rows: Array = g._options_rows("cheats")
+			r["fits"] = rows.back().key == "exit" and rows.size() + 1 <= g.win_yh - g.win_yl - 1 \
+				and rows.all(func(row: Dictionary) -> bool: return row.desc != "" and row.desc.length() <= g.OPTIONS_W - 3)
+			var skip: Dictionary = rows[10]
+			r["skip_disabled"] = skip.key == "cheat:skip_level" and not skip.enabled and skip.desc == "Enter a level first."
 		if at > 58.5 and g.shell_in_level and not r.has("warped"):
-			r["warped"] = g.LevelNumber & 0xFF)
+			r["warped"] = g.LevelNumber & 0xFF
+		if at > 63.5 and g.shell_in_level:
+			r["god_code"] = not g.cheatmode and not g.shell_cheat_get("god"))
 	vm.time_limit = DosMachine.seconds_to_units(68.0)
 	vm.on_limit = func() -> void:
 		g.exited = true
 	g.main()
 	writer.close({"game": game})
 	g.options = null
+	vm.int8 = Callable()
+	vm.int9 = Callable()
+	g.vm = null
 	vm.on_display = Callable()
 	vm.on_limit = Callable()
 	return r
@@ -156,7 +169,7 @@ func _effects(root: String, game: String, out: String) -> Dictionary:
 			r["god_at_start"] = g.cheatmode
 			g.shell_cheat_set("god", false)
 			var off: Dictionary = {}
-			for key: String in ["infinite_ammo", "infinite_lives", "no_clip", "jump", "slow_motion", "freeze_enemies"]:
+			for key: String in ["infinite_ammo", "infinite_lives", "no_clip", "jump", "slow_motion", "freeze_enemies", "reveal_secrets"]:
 				off[key] = g.shell_cheat_get(key)
 			r["off_at_start"] = off
 			g.gamestate.ammo = 5
@@ -234,6 +247,9 @@ func _effects(root: String, game: String, out: String) -> Dictionary:
 	vm.on_display = Callable()
 	vm.on_limit = Callable()
 	g.after_startup = Callable()
+	vm.int8 = Callable()
+	vm.int9 = Callable()
+	g.vm = null
 	return r
 
 

@@ -494,28 +494,65 @@ func SaveGame(file: BE_FILE_T) -> bool:
 	return true
 
 
+const SaveLayout = preload("res://games/galaxy/save_layout.gd")
+
+
+func _valid_save(file: BE_FILE_T) -> bool:
+	if file == null or data == null or file.pos < 0:
+		return false
+	var probe: BE_FILE_T = BE_FILE_T.new()
+	probe.data = file.data
+	probe.pos = file.pos
+	var state: gametype = gametype.new()
+	if not LoadGameState(probe, state):
+		return false
+	if state.mapon < 0 or state.mapon >= GAMELEVELS or not data.has_map(state.mapon):
+		return false
+	# A game resumed by the DOS game loop can have difficulty gd_Continue.
+	if state.difficulty < gd_Continue or state.difficulty > gd_Hard:
+		return false
+	var cells: int
+	if state.mapon < mapheaderseg.size() and mapheaderseg[state.mapon] != null:
+		var header: maptype = mapheaderseg[state.mapon]
+		cells = header.width * header.height
+	else:
+		var map: Dictionary = data.load_map(state.mapon)
+		if map.is_empty():
+			return false
+		cells = int(map.width) * int(map.height)
+	var first: int = SaveLayout.objects_start(file.data, probe.pos, cells, MAXACTORS)
+	# SAVEOBJECT_FIELDS word 15 is the DOS state offset. Check only Keen:
+	# the original permits a null state on a creature reverting from a flower.
+	return first >= 0 and file.data.decode_u16(first) == keenobj \
+		and RefKeen_GetObjStatePtrFromDOSPointer(file.data.decode_u16(first + 30)) != null
+
+
 func LoadGame(file: BE_FILE_T) -> bool:
 	var prev: objtype
 	var next: objtype
 	var followed: objtype
 
 	# (REFKEEN) Reading fields one-by-one in a cross-platform manner
-	if not LoadGameState(file, gamestate):
+	if not _valid_save(file) or not LoadGameState(file, gamestate):
 		return false
 
-	# drop down a cache level and mark everything, so when the option screen
-	# is exited it will be cached
-
-	ca_levelbit >>= 1
-	ca_levelnum -= 1
-
-	SetupGameLevel(false)    # load in and cache the base old level
+	# The panel marks the cache level below it and fills it on exit. F9
+	# already runs at the gameplay level, so shifting down would clear
+	# the active bit and leave a different level's graphics uncached.
+	var from_panel: bool = file.name != QUICK_FILE and ca_levelnum > 0
+	if from_panel:
+		ca_levelbit >>= 1
+		ca_levelnum -= 1
+	SetupGameLevel(false)
+	if not quitting:
+		if not from_panel:
+			CA_CacheMarks("", true)
+		titleptr[ca_levelnum] = levelnames[mapon]
+	if from_panel:
+		ca_levelbit = (ca_levelbit << 1) & 0xFF
+		ca_levelnum += 1
 	if quitting:
 		return false
-	titleptr[ca_levelnum] = levelnames[mapon]
-
-	ca_levelbit = (ca_levelbit << 1) & 0xFF
-	ca_levelnum += 1
 
 	var expanded: int = u16(mapwidth * mapheight * 2)
 	MM_GetPtr("kd:bigbuffer", expanded)
@@ -533,8 +570,10 @@ func LoadGame(file: BE_FILE_T) -> bool:
 			MM_FreePtr("kd:bigbuffer")
 			return false
 
-		# (the compressed length where CA_RLEWexpand wants the expanded one: as the C)
-		CA_RLEWexpand(bigbuffer, mapsegs[i], compressed, RLETAG)
+		# The DOS routine used the compressed size as a stop condition. Enhanced
+		# quickloads must also restore changed tiles near the end of each plane.
+		var length: int = expanded if file.name == QUICK_FILE else compressed
+		CA_RLEWexpand(bigbuffer, mapsegs[i], length, RLETAG)
 
 	MM_FreePtr("kd:bigbuffer")
 
@@ -1068,10 +1107,7 @@ func _quick_write() -> bool:
 		and BE_Cross_writeInt8LEBuffer(file, game.name, MaxGameName + 1) == MaxGameName + 1 \
 		and BE_Cross_writeInt8LE(file, 0) == 1 \
 		and SaveGame(file)
-	BE_Cross_close(file)
-	if not ok:
-		BE_Cross_remove(QUICK_FILE)
-	return ok
+	return ok and BE_Cross_close(file)
 
 
 func _quick_read() -> bool:
@@ -3022,18 +3058,6 @@ func release_links() -> void:
 	states = {}
 
 
-## Whether this object's class (DrmGame or a script after it) defines `fn` (a stub of DrmDecl's
-## does not count).
-func _defined_after_decl_drm(fn: StringName) -> bool:
-	var s: Script = get_script()
-	var decl: Script = load("res://games/dreams/drm_decl.gd")
-	while s != null and s != decl:
-		if s.source_code.contains("\nfunc %s(" % fn):
-			return true
-		s = s.get_base_script()
-	return false
-
-
 ## The program: what ReflectionHLE does to start Keen Dreams (be_startup.c's BE_Cross_InitGame
 ## and BEL_Cross_DoCallMainFunc), then main (kdreams_exe_main), then the rest of Quit. `argv`: the
 ## command line after the program's name. The version comes from DreamsData's identification.
@@ -3063,10 +3087,7 @@ func kd_main_entry(argv: PackedStringArray) -> void:
 	RefKeen_Patch_id_vw()
 	RefKeen_Patch_id_vw_ae()
 	RefKeen_Patch_kd_demo()
-	if _defined_after_decl_drm(&"RefKeen_Patch_kd_keen"):
-		RefKeen_Patch_kd_keen()
-	else:
-		push_warning("DrmGame: RefKeen_Patch_kd_keen is not ported yet; skipped")
+	RefKeen_Patch_kd_keen()
 	RefKeen_Patch_kd_play()
 	# statetype_ptr_conversion.c (DreamsGame's): the states' 16-bit offsets for this version
 	if has_method(&"RefKeen_FillObjStatesWithDOSPointers"):

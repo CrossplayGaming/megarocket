@@ -27,6 +27,12 @@ var data: GalData
 var blit: Object = ClassDB.instantiate("D2Blit") if ClassDB.class_exists("D2Blit") else null
 
 
+## D2Blit extends Object, so dropping this RefCounted owner alone cannot release it.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and is_instance_valid(blit):
+		blit.free()
+
+
 # --------------------------------------------------------------- arithmetic
 
 static func s16(v: int) -> int:

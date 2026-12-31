@@ -519,9 +519,12 @@ def save02():
     import gdtest
     code, out = gdtest.run("save02_quicksave", [], timeout=900.0, quiet=True)
     code2, out2 = gdtest.run("save02v_quicksave", [], timeout=900.0, quiet=True)
-    code3, out3 = gdtest.run("save02d_quicksave", [], timeout=600.0, quiet=True)
-    code = max(code, code2, code3)
-    out = out + out2 + out3
+    code = max(code, code2)
+    out += out2
+    for game in ("kdreams", "kdreams193"):
+        result, log = gdtest.run("save02d_quicksave", [f"--folder={game}"], timeout=600.0, quiet=True)
+        code = max(code, result)
+        out += log
     for line in out.splitlines():
         if "FAIL" in line or "checks" in line or "ERROR" in line:
             print("  " + line.strip())
@@ -633,6 +636,9 @@ def v1506():
     frames the rules cannot settle listed."""
     import gdtest
     code, out = gdtest.run("v15_closet", [], timeout=1800.0, quiet=True)
+    page_code, page_out = gdtest.run("v15_closet_page", [], timeout=300.0, quiet=True)
+    code = max(code, page_code)
+    out += page_out
     for line in out.splitlines():
         if "FAIL" in line or "checks" in line or "ERROR" in line or "Keen frames" in line:
             print("  " + line.strip())
@@ -821,7 +827,7 @@ def maker10():
 
 
 def maker11():
-    """MAKER-11: Keen Maker's first-time tour: shown the first time, six framed steps through with A, then
+    """MAKER-11: one press to build or opt into the tour, six framed steps through with A, then
     seen; the menu brings it back, Skip ends it (tests/maker14_tour.gd)."""
     import gdtest
     code, out = gdtest.run("maker14_tour", [], timeout=600.0, quiet=True)
@@ -1478,8 +1484,10 @@ def cheat01():
     import gdtest
     code = max(cheat_read_points("godot/games/galaxy"), cheat_read_points("godot/games/vorticons"),
                cheat_read_points("godot/games/dreams"))
-    for test, mark, args in (("cheat01_galaxy", "objects", []), ("cheat01_vorticons", "keen1:", []),
-                             ("cheat01_dreams", "creatures", []), ("cheat01_dreams", "creatures", ["--folder=kdreams"])):
+    runs = [("cheat01_galaxy", "objects", [f"--game=keen{n}"]) for n in (4, 5, 6)]
+    runs += [("cheat01_vorticons", f"keen{n}:", [f"--game=keen{n}"]) for n in (1, 2, 3)]
+    runs += [("cheat01_dreams", "creatures", [f"--folder={game}"]) for game in ("kdreams", "kdreams193")]
+    for test, mark, args in runs:
         code2, out = gdtest.run(test, args, timeout=600.0, quiet=True)
         code = max(code, code2)
         for line in out.splitlines():
@@ -1729,6 +1737,26 @@ def scr05v():
                 print("  %s: %s" % (game, line.strip()))
         worst = max(worst, code)
     return worst
+
+
+def save07():
+    """Damaged manual saves and quicksaves must not overwrite a running game."""
+    import gdtest
+    code, out = gdtest.run("save07_validation", [], timeout=240.0, quiet=True)
+    for line in out.splitlines():
+        if any(s in line for s in ("FAIL", "checks", "ERROR", "COULD-NOT-RUN")):
+            print("  " + line.strip())
+    return code
+
+
+def audio08():
+    """AdLib notes keep time across gap refills, live volume changes and interruptions."""
+    import gdtest
+    code, out = gdtest.run("audio08_phrase", [], timeout=120.0, quiet=True)
+    for line in out.splitlines():
+        if any(s in line for s in ("Mixer:", "FAIL", "checks", "ERROR", "COULD-NOT-RUN")):
+            print("  " + line.strip())
+    return code
 
 
 def audio06():
@@ -2011,7 +2039,7 @@ def and02a():
 
 def shell10():
     """On the emulator: the launcher's export of all seven games imported in one pick, 7 of 7 found, and
-    Keen 1-6 each started by keyboard from its tile and drawing (tools/android_check.py --export)."""
+    All seven games started by keyboard from its tile and drawing (tools/android_check.py --export)."""
     p = subprocess.run([sys.executable, str(Path(__file__).parent / "android_check.py"), "--export"], capture_output=True,
                        text=True, encoding="utf-8", errors="replace", timeout=3000)
     for line in p.stdout.splitlines():
@@ -2204,6 +2232,7 @@ CHECKS = {
     "REND-09": (rend09, "fast"),
     "CHEAT-03": (cheat03, "fast"),
     "SAVE-02": (save02, "fast"),
+    "SAVE-07": (save07, "fast"),
     "SAVE-06": (save06, "fast"),
     "MAKER-01": (maker01, "fast"),
     "MAKER-02": (maker02, "fast"),
@@ -2237,6 +2266,7 @@ CHECKS = {
     "CTRL-05": (ctrl05, "fast"),
     "MENU-08": (menu08, "fast"),
     "AUDIO-06": (audio06, "fast"),
+    "AUDIO-08": (audio08, "fast"),
     "SHELL-15": (shell15, "fast"),
     "SHELL-16": (shell16, "fast"),
     "SCR-05G": (scr05g, "fast"),

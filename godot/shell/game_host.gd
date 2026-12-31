@@ -16,7 +16,7 @@ extends Control
 ## stalls (a dragged window, a slow frame), the game catches up by one
 ## refresh at most, and never runs fast to make up the rest.
 ## SHELL-08: if the pad being played with is unplugged, the game pauses the
-## same way and says so; plugging it back in, or any key, goes on.
+## same way and says so. Reconnect, press a key or tap to continue in focus.
 ## SHELL-04: Back and Start held together on a pad for three seconds give the
 ## pad's buttons back their defaults, whatever the game is doing.
 
@@ -58,12 +58,18 @@ var _play_level: int = -1
 ## REND-04: the wide view on (Keen 1-3), and the window size it was last fitted to
 var _wide: bool = false
 var _fitted: Vector2 = Vector2.ZERO
+var _fitted_native: bool = false
+var _last_pixels := PackedByteArray()
+var _last_palette := PackedByteArray()
 const WIDE_MAX: int = 448    # the widest view, in the original's pixels (four tiles more each side)
 var _done: bool = false
 var _quit_message: String = ""
 ## SHELL-06: paused while the window is out of focus (or by set_paused).
 var paused: bool = false
+var _focus_lost: bool = false
+var _suspended: bool = false
 var _held: Dictionary = {}            # scancode -> true while the player holds it
+var _keyboard_sent: Dictionary = {}   # keyboard key -> the code held
 var _paused_label: Label = null
 ## The most the machine may lag the wall clock before the lag is dropped: one
 ## refresh, so a stall costs at most one catch-up frame.
@@ -80,6 +86,7 @@ var force_touch: bool = false
 ## The pads connected now (Input's; a test gives its own).
 var connected_pads: Callable = func() -> Array: return Input.get_connected_joypads()
 const PAD_GONE_TEXT: String = "Controller disconnected\nReconnect it, or press any key to go on"
+const PAD_GONE_TOUCH_TEXT: String = "Controller disconnected\nReconnect or tap to continue"
 
 ## sound: events gathered on the engine thread, handed over in _pace
 var audio: HostAudio = null
@@ -94,6 +101,7 @@ var _audio_started: bool = false
 ## with the game's time and why the sound had nothing to play (a crackle the player hears).
 var _audio_skips: int = 0
 var _audio_thread: Thread = null
+var _volume_change := Vector2(-1, -1)
 var _audio_running: bool = false    # set false (under _mutex) to stop the sound's thread
 ## The output's capacity in frames, read as the sound starts (what it holds is this less what is free).
 var _audio_room: int = 0
@@ -307,12 +315,11 @@ func start(found: Dictionary) -> bool:
 	vm.on_display = _on_display
 	vm.pace = _pace
 	vm.record_speaker = true
-	if engine is GalGame:
-		(engine as GalGame).sd_alOutHook = func(reg: int, value: int) -> void:
-			_opl_local.append([vm.seconds(), reg, value])
-	elif engine is DreamsGame:
-		(engine as DreamsGame).sd_alOutHook = func(reg: int, value: int) -> void:
-			_opl_local.append([vm.seconds(), reg, value])
+	if engine is GalGame or engine is DreamsGame:
+		engine.set("sd_alOutHook", func(reg: int, value: int) -> void:
+			_opl_local.append([vm.seconds(), reg, value]))
+		engine.set("sd_phrase_hook", func(chunk: PackedByteArray, ticks: int) -> void:
+			_opl_local.append([vm.seconds(), -3, chunk, float(ticks) / DosMachine.PIT_HZ]))
 	audio = HostAudio.new()
 	var settings: Settings = Settings.new(settings_path)
 	audio.configure(float(settings.get_value("music_volume", game_id)) / 100.0,
@@ -368,13 +375,27 @@ func start(found: Dictionary) -> bool:
 	_player.stream = gen
 	add_child(_player)
 	_player.play()
+	# Focus notifications can arrive during tree traversal, when add_child is forbidden.
+	_paused_label = Label.new()
+	_paused_label.name = "Paused"
+	_paused_label.text = "Paused"
+	_paused_label.add_theme_font_size_override("font_size", 32)
+	_paused_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_paused_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_paused_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_paused_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_paused_label.add_theme_color_override("font_outline_color", Color.BLACK)
+	_paused_label.add_theme_constant_override("outline_size", 6)
+	_paused_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(_paused_label)
+	_paused_label.visible = false
 	# the sound is fed on its own thread, not the screen's: a slow frame (a picture prepared the first time it
 	# is drawn, a big window) then never runs the output dry (the user, 2026-10-14: Keen 4's death sound slowed
 	# on a PC and a phone; a 4K window took 499 ms over one frame as Keen died)
+	_playback = _player.get_stream_playback()
 	_audio_running = true
 	_audio_thread = Thread.new()
-	_audio_thread.start(_audio_loop)
-	_playback = _player.get_stream_playback()
+	_audio_thread.start(_audio_loop, Thread.PRIORITY_HIGH)
 	_start_usec = Time.get_ticks_usec()
 	thread = Thread.new()
 	thread.start(_run)
@@ -440,7 +461,9 @@ func apply_setting(name: String) -> void:
 			_fit_view()
 		"music_volume", "effects_volume":
 			if audio != null:
-				audio.configure(float(options.get_value("music_volume")) / 100.0, float(options.get_value("effects_volume")) / 100.0)
+				_mutex.lock()
+				_volume_change = Vector2(float(options.get_value("music_volume")), float(options.get_value("effects_volume"))) / 100.0
+				_mutex.unlock()
 
 
 ## "Commander Keen 4" of "Commander Keen 4: Secret of the Oracle".
@@ -449,10 +472,15 @@ static func _short_title(found: Dictionary) -> String:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
-		set_paused(true)
-	elif what == NOTIFICATION_APPLICATION_FOCUS_IN and not pad_paused:
-		set_paused(false)
+	# A phone may wake before the window has focus. Neither event alone
+	# cancels a disconnected controller or the other reason to stay paused.
+	match what:
+		NOTIFICATION_APPLICATION_FOCUS_OUT: _focus_lost = true
+		NOTIFICATION_APPLICATION_FOCUS_IN: _focus_lost = false
+		NOTIFICATION_APPLICATION_PAUSED: _suspended = true
+		NOTIFICATION_APPLICATION_RESUMED: _suspended = false
+		_: return
+	set_paused(_focus_lost or _suspended or pad_paused)
 
 
 func _enter_tree() -> void:
@@ -463,6 +491,12 @@ func _enter_tree() -> void:
 func _exit_tree() -> void:
 	if Input.joy_connection_changed.is_connected(_on_joy_connection):
 		Input.joy_connection_changed.disconnect(_on_joy_connection)
+	# A window close or scene removal can skip the final _process. Wake
+	# even a paused game, then join both workers before their host goes away.
+	# The launcher is leaving too, so don't send its return-to-menu signal.
+	if thread != null:
+		stop()
+		_release()
 
 
 ## SHELL-08: the pad played with goes away (pause, say so) or comes back (go on).
@@ -472,14 +506,14 @@ func _on_joy_connection(device: int, connected: bool) -> void:
 	if not connected and not pad_paused:
 		pad_paused = true
 		set_paused(true)
-		_paused_label.text = PAD_GONE_TEXT
+		_paused_label.text = PAD_GONE_TOUCH_TEXT if force_touch or DisplayServer.is_touchscreen_available() else PAD_GONE_TEXT
 	elif connected and pad_paused:
 		_resume_from_pad()
 
 
 func _resume_from_pad() -> void:
 	pad_paused = false
-	set_paused(false)
+	set_paused(_focus_lost or _suspended)
 	if _paused_label != null:
 		_paused_label.text = "Paused"
 
@@ -490,9 +524,17 @@ func _resume_from_pad() -> void:
 func set_paused(on: bool) -> void:
 	if on == paused or thread == null:
 		return
+	# The overlay sees touches before this parent. While paused they must
+	# reach the resume prompt without firing an action underneath it.
+	if overlay != null:
+		overlay.set_process_input(not on)
+		if on:
+			overlay.release_all()
 	if on:
 		for code: int in _held.keys():
 			send_key(code, false)
+		_keyboard_sent.clear()
+		_touch_sent.clear()
 		_pad_sent.clear()
 		_chord_held.clear()
 		_chord_device = -1
@@ -502,17 +544,7 @@ func set_paused(on: bool) -> void:
 	_mutex.unlock()
 	if _player != null:
 		_player.stream_paused = on
-	if on:
-		if _paused_label == null:
-			_paused_label = Label.new()
-			_paused_label.name = "Paused"
-			_paused_label.text = "Paused"
-			_paused_label.add_theme_font_size_override("font_size", 32)
-			_paused_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
-			add_child(_paused_label)
-		_paused_label.visible = true
-	elif _paused_label != null:
-		_paused_label.visible = false
+	_paused_label.visible = on
 
 
 ## The player leaves: the program is told to quit at its next machine event.
@@ -550,21 +582,28 @@ func _pace() -> void:
 			vm.key_down_now(k[0])
 		else:
 			vm.key_up_now(k[0])
-	# the sound events so far go to the screen side
-	if not _opl_local.is_empty() or not vm.speaker_events.is_empty():
-		var batch: Array = _opl_local
+	# Publish the timestamp and its events together. Keep the original register
+	# order for simultaneous writes, interleaving the speaker's chronological log.
+	var spk: PackedInt64Array = vm.speaker_events
+	var batch: Array = _opl_local
+	if not batch.is_empty() or not spk.is_empty():
 		_opl_local = []
-		var spk: PackedInt64Array = vm.speaker_events
+	if not spk.is_empty():
 		vm.speaker_events = PackedInt64Array()
 		var unit: float = float(DosMachine.PIT_HZ * DosMachine.UNIT)
+		var pos: int = 0
 		for i: int in range(0, spk.size(), 2):
-			batch.append([float(spk[i]) / unit, -1, int(spk[i + 1])])
-		_mutex.lock()
+			var at: float = float(spk[i]) / unit
+			while pos < batch.size() and float(batch[pos][0]) <= at:
+				pos += 1
+			batch.insert(pos, [at, -1, int(spk[i + 1])])
+			pos += 1
+	_mutex.lock()
+	if not batch.is_empty():
 		_audio_pending.append_array(batch)
-		_machine_t = vm.seconds()
-		_mutex.unlock()
-	else:
-		_machine_t = vm.seconds()
+	_machine_t = vm.seconds()
+	var was_paused: bool = paused
+	_mutex.unlock()
 	if stopping:
 		if engine is GalGame:
 			(engine as GalGame).Quit("")
@@ -574,9 +613,6 @@ func _pace() -> void:
 			(engine as VortActs).exited = true
 		return
 	# SHELL-06: paused, the machine waits here; its clock resumes from now
-	_mutex.lock()
-	var was_paused: bool = paused
-	_mutex.unlock()
 	if not keys.is_empty():
 		_keys_until = vm.now + 2
 	if was_paused and vm.now >= _keys_until:    # the key-ups just given go in first
@@ -611,10 +647,14 @@ func _on_display() -> void:
 			frames_made += 1
 			_mutex.unlock()
 		return
+	# Copy on the simulation thread before taking the lock it shares with audio and input.
+	var indices := card.frame_pixels.duplicate()
+	var palette := card.frame_palette.duplicate()
+	var list: Dictionary = _shown_list() if _native != null else {}
 	_mutex.lock()
-	_frame_indices = card.frame_pixels.duplicate()
-	_frame_palette = card.frame_palette.duplicate()
-	_frame_list = _shown_list() if _native != null else {}
+	_frame_indices = indices
+	_frame_palette = palette
+	_frame_list = list
 	_frame_new = true
 	frames_made += 1
 	_mutex.unlock()
@@ -626,11 +666,12 @@ func _on_display() -> void:
 ## (Megarocket 1.0: never stretch, never black bars). The engine is told the wide view's extra tiles each
 ## side (J-30: creatures wake by them) whenever the wide view is on, so play and the view agree.
 func _fit_view() -> void:
+	_fitted = Vector2.ZERO    # a setting changed, possibly without a resize
 	_layout_stage(_native != null and _native.visible)
 
 
 func _layout_stage(native: bool) -> void:
-	if options == null or size.x <= 0.0 or size.y <= 0.0:
+	if (_fitted == size and native == _fitted_native) or options == null or size.x <= 0.0 or size.y <= 0.0:
 		return
 	# one original pixel's width against its height: 4:3 makes 320 pixels as wide as 266.7 tall ones
 	var px_w: float = (4.0 / 3.0 * 200.0 / 320.0) if options.get_value("pixel_shape") == "4:3" else 1.0
@@ -640,6 +681,7 @@ func _layout_stage(native: bool) -> void:
 		# a map's edge the view keeps inside the map and so stands wholly to one side of the camera
 		engine.set("wide_tiles", (wide_px - 320 + 15) / 16 if _wide and wide_px > 320 else 0)
 	_fitted = size
+	_fitted_native = native
 	if native and _wide:
 		var u: Vector2 = Vector2(size.y / 200.0 * px_w, size.y / 200.0)
 		var r: Rect2 = Rect2(Vector2((size.x - wide_px * u.x) / 2.0, 0.0), Vector2(wide_px * u.x, size.y))
@@ -779,11 +821,9 @@ func text_entry() -> bool:
 ## (SCR-05) the d-pad's own codes and the menus' keys.
 func _pad(b: Variant, down: bool) -> void:
 	if not down:
-		if _pad_sent.has(b):
-			send_key(int(_pad_sent[b]), false)
-			_pad_sent.erase(b)
+		_release_input(_pad_sent, b)
 		return
-	if _pad_sent.has(b):
+	if paused or _pad_sent.has(b):
 		return
 	var code: int = 0
 	var quick: bool = options != null and bool(options.get_value("quicksave"))
@@ -810,8 +850,20 @@ func _pad(b: Variant, down: bool) -> void:
 		code = int(PAD_MENU.get(b, 0))
 	if code != 0:
 		_pad_sent[b] = code
-		_pad_escape(code == 0x01)
-		send_key(code, true)
+		if not _held.has(code):
+			_pad_escape(code == 0x01)
+			send_key(code, true)
+
+
+## The stick, d-pad, touch and keyboard can hold the same menu arrow. Release
+## the scan code only when the last source lets go. Ignore stale releases.
+func _release_input(source: Dictionary, button: Variant) -> void:
+	if not source.has(button):
+		return
+	var code: int = source[button]
+	source.erase(button)
+	if not (_pad_sent.values().has(code) or _touch_sent.values().has(code) or _keyboard_sent.values().has(code)):
+		send_key(code, false)
 
 
 ## A key of the on-screen controls pressed or let go (AND-03): sent as it is, but while a line is typed
@@ -819,15 +871,17 @@ func _pad(b: Variant, down: bool) -> void:
 ## (PadTextEntry); its release lets go of the code its press sent.
 func _touch_key(code: int, down: bool) -> void:
 	if not down:
-		send_key(int(_touch_sent.get(code, code)), false)
-		_touch_sent.erase(code)
+		_release_input(_touch_sent, code)
+		return
+	if paused or _touch_sent.has(code):
 		return
 	var sent: int = int(TOUCH_TYPING.get(code, code)) if text_entry() else code
 	_touch_sent[code] = sent
 	# J-49: the on-screen Menu (Escape) is the player's way back like the pad's B and Start (the user,
 	# 2026-10-11): on Keen 4-6's main card in a game it goes back to the game; the other keys are keys
-	_pad_escape(sent == 0x01)
-	send_key(sent, true)
+	if not _held.has(sent):
+		_pad_escape(sent == 0x01)
+		send_key(sent, true)
 
 
 ## The overlay shows on a touch screen while no pad is in use (J-54: or always, the player's Show with a
@@ -925,25 +979,27 @@ func _process(_delta: float) -> void:
 		fresh = false
 	if fresh and idx.size() == 320 * 200 and pal.size() >= 48:
 		_text_view.visible = false
-		_index_image.set_data(320, 200, false, Image.FORMAT_R8, idx)
-		_index_tex.update(_index_image)
-		_palette_image.set_data(16, 1, false, Image.FORMAT_RGB8, pal.slice(0, 48))
-		_palette_tex.update(_palette_image)
 		frames_shown += 1
 		_backdrop.set_palette(pal)
-		if _native != null:
-			# the shell's views draw the game's play; the 320x200 (framed) everything else
-			var native: bool = not list.is_empty()
-			if native:
-				_native.show_frame(engine, list, pal, machine_t, idx)
-			_native.visible = native
-			_view.visible = not native
+		var native: bool = _native != null and not list.is_empty()
+		if native:
+			_native.show_frame(engine, list, pal, machine_t, idx)
 		else:
-			_view.visible = true    # (back from a text screen, with no native view: Keen Dreams)
+			# The fixed-resolution view is hidden during native play. Upload
+			# only the textures it needs, including palette-only fades.
+			if idx != _last_pixels:
+				_last_pixels = idx
+				_index_image.set_data(320, 200, false, Image.FORMAT_R8, idx)
+				_index_tex.update(_index_image)
+			if pal != _last_palette:
+				_last_palette = pal
+				_palette_image.set_data(16, 1, false, Image.FORMAT_RGB8, pal.slice(0, 48))
+				_palette_tex.update(_palette_image)
+		if _native != null:
+			_native.visible = native
+		_view.visible = not native
 	_layout_stage(_native != null and _native.visible)
 	if done and thread != null:
-		thread.wait_to_finish()
-		thread = null
 		_release()
 		finished.emit(_quit_message)
 
@@ -953,21 +1009,27 @@ func _audio_loop() -> void:
 	while true:
 		_mutex.lock()
 		var running: bool = _audio_running
+		var mute: bool = paused
+		var volumes: Vector2 = _volume_change
+		_volume_change.x = -1.0
 		var pending: Array = _audio_pending
 		_audio_pending = []
 		var machine_t: float = _machine_t
 		_mutex.unlock()
 		if not running:
 			return
-		_feed_audio(pending, machine_t)
+		if volumes.x >= 0:
+			audio.configure(volumes.x, volumes.y)
+		_feed_audio(pending, machine_t, mute)
 		OS.delay_msec(5)
 
 
 ## Sound: events into the mixer (in time order), samples to the output.
-func _feed_audio(pending: Array, machine_t: float) -> void:
+func _feed_audio(pending: Array, machine_t: float, mute: bool = false) -> void:
 	if audio == null:
 		return
-	pending.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
+	# Writes from one interrupt already arrive in order. An unstable sort can
+	# reorder a key-off and the next instrument at the very same timestamp.
 	var galaxy: bool = galaxy_sounds != null and galaxy_sounds.available() and options != null and bool(options.get_value("galaxy_sfx"))
 	# AUDIO-06, the tracks: the world map's or the level's, while the setting is on
 	if galaxy_sounds != null and galaxy_sounds.available() and options != null and engine is VortScreens:
@@ -984,11 +1046,15 @@ func _feed_audio(pending: Array, machine_t: float) -> void:
 		if e[1] == -1:
 			# AUDIO-06: with Keen 4-6's effects on, the speaker is silent (its sequencer runs on)
 			audio.push_speaker(e[0], 0 if galaxy else e[2])
+		elif e[1] == -3:
+			audio.play_notes(e[0], e[2], e[3])
 		elif e[1] == -2:
 			if galaxy and e[2] >= 1 and e[2] <= _sound_names.size():
 				audio.play_sfx(e[0], GalaxySounds.writes(galaxy_sounds.sound_for(_sound_names[e[2] - 1]), e[0]))
 		else:
 			audio.push_opl(e[0], e[1], e[2])
+	if mute:
+		return
 	if not _audio_started:
 		if machine_t <= AUDIO_LATENCY:
 			return
@@ -1016,15 +1082,19 @@ func _feed_audio(pending: Array, machine_t: float) -> void:
 	var free: int = _playback.get_frames_available()
 	var gap: int = mini(audio_refill(float(maxi(_audio_room - free, 0)) / HostAudio.RATE, machine_t - audio.t), free)
 	if gap > 0:
-		_playback.push_buffer(audio.render(gap, true))
+		_push_samples(audio.render(gap, true))
 		free -= gap
 	var room: int = int((machine_t - audio.t) * HostAudio.RATE)
 	var n: int = mini(free, maxi(room, 0))
 	if n > 0:
-		_playback.push_buffer(audio.render(n))
+		_push_samples(audio.render(n))
 
 
-## Frames of silence that put AUDIO_LATENCY of sound back in hand: held is what the output still holds,
+func _push_samples(samples: PackedVector2Array) -> void:
+	_playback.push_buffer(samples)
+
+
+## Extra samples that put AUDIO_LATENCY of sound back in hand: held is what the output still holds,
 ## ready what the audio clock can render now (seconds). The machine drops a stall's time (_pace) while the
 ## output plays on in real time, so each stall leaves less in hand, and once it was near empty every later
 ## hitch ran it dry (Keen 4-6's death sound turning to static on a phone, 2026-10-12): when it falls under a
@@ -1036,8 +1106,13 @@ static func audio_refill(held: float, ready: float) -> int:
 	return int((AUDIO_LATENCY - held - ready) * HostAudio.RATE)
 
 
-## Breaks the references between the machine, its handlers and the engine.
+## Both the normal finish and tree exit join outside the mutex. The worker
+## needs it to observe stop() in _pace and to publish its final state.
 func _release() -> void:
+	if thread != null:
+		if thread.is_started():
+			thread.wait_to_finish()
+		thread = null
 	if vm != null:
 		vm.pace = Callable()
 		vm.on_display = Callable()
@@ -1048,19 +1123,22 @@ func _release() -> void:
 		_mutex.lock()
 		_audio_running = false
 		_mutex.unlock()
-		_audio_thread.wait_to_finish()
+		if _audio_thread.is_started():
+			_audio_thread.wait_to_finish()
 		_audio_thread = null
 	if audio != null:
 		audio.close()
 		audio = null
-	if _player != null:
+	if is_instance_valid(_player):
 		_player.stop()
 	if engine is GalGame:
 		(engine as GalGame).sd_alOutHook = Callable()
+		(engine as GalGame).sd_phrase_hook = Callable()
 		(engine as GalGame).CK_ReleaseLinks()
 		(engine as GalGame).RF_Shutdown()
 	elif engine is DreamsGame:
 		(engine as DreamsGame).sd_alOutHook = Callable()
+		(engine as DreamsGame).sd_phrase_hook = Callable()
 		(engine as DreamsGame).RF_Shutdown()
 		(engine as DreamsGame).release_links()
 	elif engine != null:
@@ -1090,15 +1168,40 @@ func send_key(scancode: int, down: bool) -> void:
 
 
 func _input(event: InputEvent) -> void:
-	if thread == null:
+	if thread == null or _focus_lost or _suspended:
 		return
 	if pad_paused:
-		# any key (or a button on another pad) goes on; the key itself is not played
-		if (event is InputEventKey and event.pressed and not event.echo) or (event is InputEventJoypadButton and event.pressed):
-			_resume_from_pad()
-			get_viewport().set_input_as_handled()
+		# The resume press itself must not reach the game.
+		if event is InputEventJoypadButton and event.pressed:
+			pad_device = event.device
+		elif event is InputEventScreenTouch and event.pressed and not event.canceled:
+			pad_device = -1
+		elif not (event is InputEventKey and event.pressed and not event.echo):
+			return
+		_resume_from_pad()
+		get_viewport().set_input_as_handled()
 		return
-	if event is InputEventJoypadButton or event is InputEventJoypadMotion:
+	if paused:
+		return
+	if (event is InputEventJoypadButton or event is InputEventJoypadMotion) and event.device != pad_device:
+		# An idle pad can report drift, a centred stick or an unused right axis.
+		# It must neither take control nor release another pad's held directions.
+		if event is InputEventJoypadMotion:
+			if event.axis in [JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y]:
+				if absf(event.axis_value) < STICK_DEADZONE:
+					return
+			elif event.axis in [JOY_AXIS_TRIGGER_LEFT, JOY_AXIS_TRIGGER_RIGHT]:
+				if event.axis_value <= STICK_DEADZONE:
+					return
+			else:
+				return
+		elif not event.pressed:
+			return
+		for b: Variant in _pad_sent.keys():
+			_pad(b, false)
+		_chord_held.clear()
+		_chord_device = -1
+		_chord_since = -1
 		pad_device = event.device
 	# SHELL-04: Back and Start, watched whatever else takes them; the second of the two down is kept from
 	# the game (the first did its own thing already)
@@ -1143,8 +1246,12 @@ func _input(event: InputEvent) -> void:
 	if code == 0:
 		return
 	if k.pressed:
-		_pad_escape(false)
-	send_key(code, k.pressed)
+		_keyboard_sent[k.keycode] = code
+		if not _held.has(code):
+			_pad_escape(false)
+			send_key(code, true)
+	else:
+		_release_input(_keyboard_sent, k.keycode)
 	get_viewport().set_input_as_handled()
 
 

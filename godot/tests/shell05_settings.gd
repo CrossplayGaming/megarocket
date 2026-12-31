@@ -47,6 +47,21 @@ func _init() -> void:
 	var u: Settings = Settings.new(p)
 	t.ok("an unreadable file reads as defaults, says so, and is kept aside (%s)" % u.error,
 		u.get_value("effects_volume") == 80 and u.error != "" and FileAccess.file_exists(p + ".bad"))
+	# Simulate storage failures with a directory at the staging path. This
+	# works regardless of the current user's file permissions.
+	var slot: String = p + ".slot"
+	var old := PackedByteArray([1, 2, 3])
+	var next := PackedByteArray([5, 6])
+	t.ok("a new save is readable", PlayerFile.write(slot, old) and PlayerFile.read(slot) == old)
+	DirAccess.make_dir_absolute(slot + ".TMP")
+	t.ok("a failed write leaves the prior save intact", not PlayerFile.write(slot, next) and PlayerFile.read(slot) == old)
+	DirAccess.remove_absolute(slot + ".TMP")
+	DirAccess.rename_absolute(slot, slot + ".BAK")
+	t.ok("an interrupted replacement reads its backup", PlayerFile.read(slot) == old)
+	t.ok("saving again replaces an interrupted write", PlayerFile.write(slot, next) and PlayerFile.read(slot) == next
+		and not FileAccess.file_exists(slot + ".BAK") and not FileAccess.file_exists(slot + ".TMP"))
+	PlayerFile.write(slot + ".BAK", old)
+	t.ok("deleting a slot cannot resurrect the backup", PlayerFile.erase(slot) and PlayerFile.read(slot).is_empty())
 	# A15: no simulation script reads settings
 	var offenders: PackedStringArray = PackedStringArray()
 	for root: String in ["res://games", "res://sim"]:

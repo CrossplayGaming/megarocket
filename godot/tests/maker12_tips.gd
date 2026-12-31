@@ -20,9 +20,17 @@ func _go() -> void:
 	var seen: Settings = Settings.new(Settings.default_path())
 	seen.set_value("maker_tour_done", true)
 	seen.save()
-	var scene: Node = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+	var folder: String = str(T.options().get("game_data", ""))
+	if folder.is_empty():
+		t.blocked("need --game_data")
+		t.finish(self)
+		return
+	var scene: Launcher = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+	scene.scan_on_ready = false
+	scene.make_art = false
 	root.add_child(scene)
-	for i: int in range(120):
+	scene.show_results(GameFinder.new().scan_folder(folder))
+	for i: int in range(3):
 		await process_frame
 	scene.call("open_maker")
 	for i: int in range(20):
@@ -59,12 +67,14 @@ func _go() -> void:
 			wrong.append("%s: %s" % [k, got.get(k, "none")])
 	t.ok("each kind of part has its tip (%s)" % (", ".join(wrong) if not wrong.is_empty() else "all right"), wrong.is_empty())
 	m.view.plane = m.model.parts.marker_plane()
-	m.view.value = 4
+	m.view.value = 4    # council member
+	t.ok("the council member is a character", m.tip().begins_with("Place it where"))
+	m.view.value = 12    # Bounder
 	var creature: String = m.tip()
 	m.view.tool = "erase"
 	var eraser: String = m.tip()
 	t.ok("a creature is put where it starts; the eraser takes whole objects (%s / %s)" % [creature, eraser],
-		creature.begins_with("Put it where it starts") and eraser.begins_with("Erase takes a whole object"))
+		creature.begins_with("Place a creature") and eraser.begins_with("Erase takes a whole object"))
 	var names: Array = []
 	var loose: int = 0
 	var tp: int = m.model.parts.tile_plane()

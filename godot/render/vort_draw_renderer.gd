@@ -54,7 +54,9 @@ func render(eng: Object, list: Dictionary) -> PackedByteArray:
 			_tile(tiles, anim[abase + num] >> 5, int(t[0]) * 8, int(t[1]))
 		else:
 			_masked_tile(tiles, num & 0x7FFF, int(t[0]) * 8, int(t[1]))
-	# the pictures
+	# DrawPicFile's full-screen image and the pictures added on top
+	if list.has("screen"):
+		_blit(list.screen, W, H, GRID, GRID)
 	for p: Array in list.pics:
 		var pic: Dictionary = data.pics[int(p[2])]
 		_blit(pic.pixels, int(pic.w), int(pic.h), int(p[0]) * 8, int(p[1]))

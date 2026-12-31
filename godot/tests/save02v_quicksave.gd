@@ -99,11 +99,26 @@ func _game(root: String, game: String, mode: String) -> void:
 			st.has("walked_x") and st.walked_x != st.saved_x and st.get("back_x", -1) == st.saved_x)
 		t.ok("%s: after leaving the level, F9 on the map went back into level 1 as saved (Keen at %s, done %s)" % [game, st.get("again_x", "?"), st.get("done_flag", "?")],
 			st.get("again_x", -1) == st.saved_x and st.get("done_flag", true) == false)
-		var fresh: VortActs = VortKeen1.new()
+		var fresh: VortActs = VortKeen3.new() if game == "keen3" else (VortKeen2.new() if game == "keen2" else VortKeen1.new())
 		fresh.data = d
 		fresh.save_dir = g.save_dir
 		fresh._quick_read()
 		t.ok("%s: a new session reads the quicksave (level %s)" % [game, fresh._quick.get("level", "none")], fresh._quick.get("level", -1) == 1)
+		if not fresh._quick.is_empty():
+			var expected: int = fresh._quick.state.bigbuffer[0]
+			fresh._quick_apply()
+			fresh.bigbuffer[0] ^= 255
+			fresh._quick_apply()
+			t.eq(game + " loading twice still restores the saved map", fresh.bigbuffer[0], expected)
+			var snapshot: Dictionary = fresh._quick_state()
+			fresh.bigbuffer[0] ^= 255
+			t.eq(game + " walking cannot change a saved map", snapshot.bigbuffer[0], expected)
+			var damaged: Dictionary = fresh._quick.duplicate(true)
+			damaged.state.objlist[0] = {}
+			t.ok(game + " damaged objects rejected", not fresh._valid_quick(damaged))
+			damaged = fresh._quick.duplicate(true)
+			damaged.game = "CK0"
+			t.ok(game + " a different episode is rejected", not fresh._valid_quick(damaged))
 	else:
 		t.ok("%s, Classic: F7 and F9 do nothing (no quicksave)" % game, g._quick.is_empty() and not st.has("saved_x"))
 	vm.int8 = Callable()

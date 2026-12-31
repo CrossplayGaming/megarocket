@@ -145,6 +145,9 @@ var sd_musicStarted: bool = false
 
 ## The shell's OPL emulator: called with (register, value). Not game state.
 var sd_alOutHook: Callable = Callable()
+## Optional host mixer. Supply the phrase at the original first tick. Priority,
+## completion and the timer continue to be driven by the game's sound service.
+var sd_phrase_hook: Callable = Callable()
 
 
 func SD_DOS_alOut(reg: int, val: int) -> void:
@@ -267,13 +270,17 @@ func SD_AL_SoundService() -> void:
 	var i: int = 23 + sd_al_currentSfxIndex
 	var currentFrequency: int = sd_al_currentSfxData[i] if i < sd_al_currentSfxData.size() else 0
 	sd_al_currentSfxIndex += 1
-	if currentFrequency == 0:
+	if sd_phrase_hook.is_valid():
+		if sd_al_currentSfxIndex == 1:
+			sd_phrase_hook.call(sd_al_currentSfxData, sd_pitDivisor * (4 if sd_musicMode == smm_AdLib else 1))
+	elif currentFrequency == 0:
 		SD_DOS_alOut(SD_ADLIB_REG_NOTE_HI, 0)
 	else:
 		SD_DOS_alOut(SD_ADLIB_REG_NOTE_LO, currentFrequency)
 		SD_DOS_alOut(SD_ADLIB_REG_NOTE_HI, sd_al_currentSfxHiFreqByte)
 	if sd_al_currentSfxIndex >= sd_al_currentSfxLength:
-		SD_DOS_alOut(SD_ADLIB_REG_NOTE_HI, 0)
+		if not sd_phrase_hook.is_valid():
+			SD_DOS_alOut(SD_ADLIB_REG_NOTE_HI, 0)
 		sd_al_playing = false
 		sd_al_currentSfxIndex = 0
 		SD_SoundFinished()

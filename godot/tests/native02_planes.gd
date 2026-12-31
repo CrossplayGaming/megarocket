@@ -71,4 +71,9 @@ func _go() -> void:
 	t.ok("out of range: an empty array (%d bytes)" % oob.size(), oob.size() == 0)
 	var oob2: PackedByteArray = blit.planes(src, 0, PITCH, ROWS + 1)
 	t.ok("one row past the end: an empty array (%d bytes)" % oob2.size(), oob2.size() == 0)
+	blit.free()
+	var owner: GalLib = GalLib.new()
+	var id: int = owner.blit.get_instance_id()
+	owner = null
+	t.ok("The Galaxy library releases its native helper", not is_instance_id_valid(id))
 	t.finish(self)

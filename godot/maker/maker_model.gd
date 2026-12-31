@@ -15,6 +15,8 @@ const ENGINES: Dictionary = {"keen1": KeenLevel.VORTICONS, "keen2": KeenLevel.VO
 ## Keen's start: Keen 1-3 the sprite plane's 255; Keen 4-6 and Dreams the info plane's 1 (facing right; 2 left)
 const START_PLANE: Dictionary = {KeenLevel.VORTICONS: 1, KeenLevel.GALAXY: 2, KeenLevel.DREAMS: 2}
 const START_MARKERS: Dictionary = {KeenLevel.VORTICONS: [255], KeenLevel.GALAXY: [1, 2], KeenLevel.DREAMS: [1, 2]}
+## CK4_ScanInfoLayer spawns swimming Keen here. In Keen 5 the same number is an Ampton.
+const SCUBA: int = 42
 ## A new level's size by engine (cells), and the level slot it plays as (the first level after the map)
 const NEW_SIZE: Dictionary = {KeenLevel.VORTICONS: Vector2i(96, 26), KeenLevel.GALAXY: Vector2i(96, 32), KeenLevel.DREAMS: Vector2i(96, 32)}
 const NEW_SLOT: int = 1
@@ -58,6 +60,8 @@ var _redo: Array = []
 var _stroke: Array = []
 ## Whether anything changed since the last save
 var dirty: bool = false
+## The editor can keep its level-wide readouts while only the cursor moves.
+var revision: int = 0
 
 
 ## The omnispeak metadata folder for a Galaxy game (Keen 6 v1.5 its own).
@@ -78,7 +82,12 @@ func open(id: String, dir: String, ver: String = "", parts_too: bool = true) -> 
 	levels = {}
 	maps = null
 	parts = null
+	tile_defaults = {}
+	kit = null
+	terrain = null
+	slopes = null
 	_all_levels = []
+	_brushes.clear()
 	level = null
 	number = -1
 	_reset()
@@ -140,6 +149,9 @@ func open(id: String, dir: String, ver: String = "", parts_too: bool = true) -> 
 
 ## The game's levels, for the ground brush's shapes the slot's own level lacks
 var _all_levels: Array = []
+## Learned from unmodified originals. Reuse when remaking, reopening or importing
+## a level in the same slot instead of rescanning every map in the episode.
+var _brushes: Dictionary = {}
 ## MAKER-04: the game's whole objects, found in its levels when it is opened (with the parts)
 var kit: MakerObjects = null
 ## MAKER-06: the game's ground styles
@@ -179,19 +191,31 @@ func note_play(engine_obj: Object, from_start: bool) -> bool:
 		won = int(engine_obj.get("LevelDone")) == 1    # ex_completed
 	if won and from_start:
 		cleared_hash = fingerprint()
+		revision += 1
 	return won
 
 
 func _reset() -> void:
+	revision += 1
+	recent = []
+	recent_undo = false
 	cleared_hash = ""
-	if parts != null and original(number) != null:
-		parts.learn_brush([original(number)], _all_levels)
+	_use_brush()
 	_undo = []
 	_redo = []
 	_stroke = []
 	_paired_at = 0
 	dirty = false
 	trail = PackedVector2Array()
+
+
+func _use_brush() -> void:
+	if parts == null or original(number) == null:
+		return
+	if not _brushes.has(number):
+		parts.learn_brush([original(number)], _all_levels)
+		_brushes[number] = parts.brush
+	parts.brush = _brushes[number]
 
 
 ## The levels to choose from: [number, name] in order (Keen 1-3 name theirs by number).
@@ -284,12 +308,15 @@ func load_doc(file: String) -> bool:
 	if l.engine != engine or str(got.meta.get("game", "")) != game_id:
 		error = "%s is a level for another game" % file.get_file()
 		return false
+	var slot: int = MakerLibrary.integer(got.meta.get("slot", NEW_SLOT))
+	var base: KeenLevel = original(slot)
+	if base == null:
+		error = "This game has no level %d to play as." % slot
+		return false
 	level = l
-	number = int(got.meta.get("slot", NEW_SLOT))
-	var base: KeenLevel = original(number)
-	if base != null:
-		l.name = base.name if l.name == "" else l.name
-		l.number = number
+	number = slot
+	l.name = base.name
+	l.number = number
 	doc_name = str(got.meta.get("name", ""))
 	origin = str(got.meta.get("origin", "new"))
 	path = file
@@ -307,7 +334,7 @@ func save_doc() -> bool:
 	end_stroke()
 	var lib: MakerLibrary = MakerLibrary.new()
 	var to: String = path if path != "" else MakerLibrary.new_path(game_id)
-	if not lib.save(to, level, {"game": game_id, "name": doc_name, "slot": number, "origin": origin, "cleared": cleared_hash}, trail):
+	if not lib.save(to, level, {"game": game_id, "name": doc_name, "slot": number, "origin": origin, "cleared": cleared_hash if is_cleared() else ""}, trail):
 		error = lib.error
 		return false
 	path = to
@@ -333,6 +360,8 @@ func set_slot(n: int) -> bool:
 	if level == null or base == null or n == number:
 		return base != null and n == number
 	number = n
+	revision += 1
+	_use_brush()
 	level.number = n
 	if origin == "new":
 		level.name = base.name
@@ -356,7 +385,10 @@ func share_text() -> String:
 	var doc: Dictionary = {"megarocket_share": 1, "game": game_id, "name": doc_name, "slot": number, "origin": origin,
 		"from": from, "width": level.width, "height": level.height}
 	var base: KeenLevel = original(from) if from >= 0 else null
-	if base != null and base.width == level.width and base.height == level.height:
+	if from >= 0 and (base == null or base.width != level.width or base.height != level.height):
+		error = "This remix no longer matches its original level."
+		return ""
+	if base != null:
 		var changes: PackedInt32Array = PackedInt32Array()
 		for p: int in range(level.planes.size()):
 			for i: int in range(level.width * level.height):
@@ -364,7 +396,7 @@ func share_text() -> String:
 					changes.append_array(PackedInt32Array([p, i, level.planes[p][i]]))
 		doc["kind"] = "changes"
 		doc["base"] = fingerprint(base, from)
-		doc["changes"] = Marshalls.raw_to_base64(changes.to_byte_array().compress(FileAccess.COMPRESSION_DEFLATE))
+		doc["changes"] = "" if changes.is_empty() else Marshalls.raw_to_base64(changes.to_byte_array().compress(FileAccess.COMPRESSION_DEFLATE))
 		doc["count"] = changes.size() / 3
 	else:
 		doc["kind"] = "whole"
@@ -379,58 +411,62 @@ func share_text() -> String:
 ## Opens a shared level (share_text's) as the level being made, unsaved. False with `error`: another
 ## game's, or a remix whose game level differs here (another release).
 func open_shared(text: String) -> bool:
-	var v: Variant = JSON.parse_string(text)
-	var doc: Dictionary = v if v is Dictionary else {}
-	if int(doc.get("megarocket_share", 0)) != 1:
+	var json: JSON = JSON.new()
+	var doc: Dictionary = json.data if json.parse(text) == OK and json.data is Dictionary else {}
+	if MakerLibrary.integer(doc.get("megarocket_share")) != 1:
 		error = "That is not a shared Keen Maker level."
 		return false
 	if str(doc.get("game", "")) != game_id:
 		error = "That level is for %s." % str(doc.get("game", "another game"))
 		return false
-	var n: int = int(doc.get("slot", NEW_SLOT))
-	var w: int = int(doc.get("width", 0))
-	var h: int = int(doc.get("height", 0))
+	var n: int = MakerLibrary.integer(doc.get("slot", NEW_SLOT))
+	var w: int = MakerLibrary.integer(doc.get("width"))
+	var h: int = MakerLibrary.integer(doc.get("height"))
+	if original(n) == null or not MakerLibrary.valid_size(engine, w, h):
+		error = "The shared level has an invalid size or level number."
+		return false
 	var l: KeenLevel = null
+	var source: String = "new"
 	if doc.get("kind", "") == "changes":
-		var from: int = int(doc.get("from", n))
+		var from: int = MakerLibrary.integer(doc.get("from", n))
 		var base: KeenLevel = original(from)
 		var same: bool = base != null and fingerprint(base, from) == str(doc.get("base", ""))
 		if not same or base.width != w or base.height != h:
 			error = "That remix was made from another release of the game: its level %d differs here." % from
 			return false
 		l = base.copy()
-		var raw: PackedByteArray = Marshalls.base64_to_raw(str(doc.get("changes", ""))).decompress(int(doc.get("count", 0)) * 12, FileAccess.COMPRESSION_DEFLATE)
-		var changes: PackedInt32Array = raw.to_int32_array()
-		if changes.size() != int(doc.get("count", -1)) * 3:
+		source = "remix %d" % from
+		var count: int = MakerLibrary.integer(doc.get("count"))
+		if count < 0 or count > w * h * l.planes.size() or not doc.get("changes") is String:
+			error = "The shared level's change count is invalid."
+			return false
+		var changes: PackedInt32Array = PackedInt32Array()
+		if count > 0:
+			var raw: PackedByteArray = Marshalls.base64_to_raw(doc.changes).decompress(count * 12, FileAccess.COMPRESSION_DEFLATE)
+			changes = raw.to_int32_array()
+		if changes.size() != count * 3:
 			error = "The shared level's changes are damaged."
 			return false
 		for k: int in range(0, changes.size(), 3):
-			if changes[k] < 0 or changes[k] >= l.planes.size() or changes[k + 1] < 0 or changes[k + 1] >= w * h:
+			if changes[k] < 0 or changes[k] >= l.planes.size() or changes[k + 1] < 0 or changes[k + 1] >= w * h or changes[k + 2] < 0 or changes[k + 2] > 65535:
 				error = "The shared level's changes are damaged."
 				return false
 			l.set_word(changes[k], changes[k + 1] % w, changes[k + 1] / w, changes[k + 2])
-	else:
+	elif doc.get("kind") == "whole":
 		var base: KeenLevel = original(n)
-		l = KeenLevel.create(engine, w, h, base.name if base != null else "")
-		var planes: Array = doc.get("planes", [])
-		if w <= 0 or h <= 0 or planes.size() != l.planes.size():
+		l = KeenLevel.create(engine, w, h, base.name)
+		if not MakerLibrary.decode_planes(l, doc.get("planes")):
 			error = "The shared level is damaged."
 			return false
-		for p: int in range(planes.size()):
-			var raw: PackedByteArray = Marshalls.base64_to_raw(str(planes[p])).decompress(w * h * 2, FileAccess.COMPRESSION_DEFLATE)
-			if raw.size() != w * h * 2:
-				error = "The shared level is damaged."
-				return false
-			l.planes[p] = LevelCodec.bytes_to_words(raw)
-		var fields: Variant = doc.get("fields", {})
-		if fields is Dictionary:
-			for k: String in fields:
-				l.fields[k] = int(fields[k])
+		l.fields = base.fields.duplicate(true)
+	else:
+		error = "Unknown shared level format."
+		return false
 	l.number = n
 	level = l
 	number = n
-	doc_name = str(doc.get("name", "Shared level"))
-	origin = str(doc.get("origin", "new"))
+	doc_name = str(doc.get("name", "Shared level")).strip_edges().left(40)
+	origin = source
 	path = ""
 	_reset()
 	dirty = true
@@ -752,17 +788,19 @@ func place_stretch(i: int, from: Vector2i, to: Vector2i) -> int:
 ## MAKER-04: the whole object at (x, y) on `plane` erased (its glued cells: the foreground's left empty, a
 ## background's or Keen 1-3's given the level's plain background), one undo step. The cells erased: 0 when
 ## the cell is part of no object (one tile alone), for the caller to erase as a tile.
-func erase_object_at(plane: int, x: int, y: int) -> int:
+func erase_object_at(plane: int, x: int, y: int, in_stroke: bool = false) -> int:
 	if level == null or kit == null or not level.in_bounds(x, y):
 		return 0
 	var cells: Array[Vector2i] = kit.cells_at(level, plane, x, y)
 	if cells.size() < 2:
 		return 0
 	var blank: int = 0 if engine != KeenLevel.VORTICONS and plane == 1 else int(tile_defaults.get("background", 0))
-	begin_stroke()
+	if not in_stroke:
+		begin_stroke()
 	for c: Vector2i in cells:
 		paint(plane, c.x, c.y, blank)
-	end_stroke()
+	if not in_stroke:
+		end_stroke()
 	return cells.size()
 
 
@@ -775,12 +813,14 @@ var recent_undo: bool = false
 
 ## Sets one cell; part of the current stroke (begin_stroke / end_stroke make one undo step of a drag).
 func paint(plane: int, x: int, y: int, value: int) -> bool:
-	if level == null or not level.in_bounds(x, y):
+	if level == null or not level.in_bounds(x, y) or plane < 0 or plane >= level.planes.size():
 		return false
 	var before: int = level.get_word(plane, x, y)
+	value &= 0xffff
 	if before == value:
 		return false
 	level.set_word(plane, x, y, value)
+	revision += 1
 	_stroke.append([plane, x, y, before, value])
 	recent.append([plane, x, y, before, value])
 	dirty = true
@@ -807,7 +847,7 @@ func objects(l: KeenLevel = null) -> int:
 	var plane: int = START_PLANE[engine]
 	var n: int = 0
 	for v: int in target.planes[plane]:
-		if v != 0 and parts.marker_name(v) != "":
+		if v != 0 and not is_start(v) and parts.marker_name(v) != "":
 			n += 1
 	return n
 
@@ -817,8 +857,10 @@ func objects(l: KeenLevel = null) -> int:
 func refusal(plane: int, x: int, y: int, value: int) -> String:
 	if level == null or not level.in_bounds(x, y):
 		return "That's outside the level."
-	if plane == START_PLANE[engine] and value in START_MARKERS[engine]:
-		return "Keen starts in one place: use the Keen start tool."
+	if plane == START_PLANE[engine] and is_start(value):
+		return "Keen starts in one place. Choose Start to move him."
+	if plane == START_PLANE[engine] and is_start(level.get_word(plane, x, y)):
+		return "Move Keen's start first."
 	if plane == START_PLANE[engine] and parts != null and parts.marker_name(value) != "" 			and parts.marker_name(level.get_word(plane, x, y)) == "" and objects() >= OBJECT_LIMIT[engine]:
 		return "No room: the game holds %d creatures, items and platforms in a level." % OBJECT_LIMIT[engine]
 	return ""
@@ -876,8 +918,13 @@ func link(from: Vector2i, to: Vector2i) -> bool:
 	if level == null or engine != KeenLevel.GALAXY or not level.in_bounds(from.x, from.y) or not level.in_bounds(to.x, to.y) \
 			or not parts.is_linking(level.get_word(1, from.x, from.y)):
 		return false
+	var target: int = (to.x << 8) | to.y
+	if to.x > 255 or to.y > 255 or target == 0 or is_start(target) or parts.marker_name(target) != "":
+		return false
+	if is_start(level.get_word(2, from.x, from.y)):
+		return false
 	begin_stroke()
-	paint(2, from.x, from.y, (to.x << 8) | to.y)
+	paint(2, from.x, from.y, target)
 	end_stroke()
 	return true
 
@@ -915,9 +962,13 @@ func _put_piece(x: int, y: int, key: int) -> void:
 		paint(1, x, y, key & 0xFFFF)
 
 
-## Keen's start at (x, y) in `l` (the level being made if null): every start marker cleared, one placed
-## (facing as before). As one undo step when it is the level being made.
-func place_start(x: int, y: int, l: KeenLevel = null) -> bool:
+func is_start(v: int) -> bool:
+	return v in START_MARKERS[engine] or (game_id == "keen4" and v == SCUBA)
+
+
+## Move the single start. "Play here" keeps its type, including swimming Keen.
+## The editor's two choices in Keen 4 may explicitly switch between swimming and walking.
+func place_start(x: int, y: int, l: KeenLevel = null, mode: String = "") -> bool:
 	var target: KeenLevel = l if l != null else level
 	if target == null or not target.in_bounds(x, y):
 		return false
@@ -928,12 +979,17 @@ func place_start(x: int, y: int, l: KeenLevel = null) -> bool:
 	for yy: int in range(target.height):
 		for xx: int in range(target.width):
 			var v: int = target.get_word(plane, xx, yy)
-			if v in START_MARKERS[engine]:
+			if is_start(v):
 				value = v
 				if target == level:
 					paint(plane, xx, yy, 0)
 				else:
 					target.set_word(plane, xx, yy, 0)
+	if game_id == "keen4":
+		if mode == "swim":
+			value = SCUBA
+		elif mode == "walk" and value == SCUBA:
+			value = 1
 	if target == level:
 		paint(plane, x, y, value)
 		end_stroke()
@@ -950,7 +1006,7 @@ func start_at(l: KeenLevel = null) -> Vector2i:
 	var plane: int = START_PLANE[engine]
 	for y: int in range(target.height):
 		for x: int in range(target.width):
-			if target.get_word(plane, x, y) in START_MARKERS[engine]:
+			if is_start(target.get_word(plane, x, y)):
 				return Vector2i(x, y)
 	return Vector2i(-1, -1)
 
@@ -968,6 +1024,8 @@ func undo() -> bool:
 	if _undo.is_empty():
 		return false
 	var step: Array = _undo.pop_back()
+	_paired_at = mini(_paired_at, _undo.size())
+	revision += 1
 	for i: int in range(step.size() - 1, -1, -1):
 		var c: Array = step[i]
 		level.set_word(c[0], c[1], c[2], c[3])
@@ -979,14 +1037,16 @@ func undo() -> bool:
 
 
 func redo() -> bool:
-	if _redo.is_empty():
+	if _redo.is_empty() or not _stroke.is_empty():
 		return false
 	var step: Array = _redo.pop_back()
+	revision += 1
 	for c: Array in step:
 		level.set_word(c[0], c[1], c[2], c[4])
 		recent.append(c)
 	recent_undo = true
 	_undo.append(step)
+	_paired_at = _undo.size()
 	dirty = true
 	return true
 

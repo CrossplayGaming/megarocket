@@ -19,9 +19,17 @@ func _go() -> void:
 	var seen: Settings = Settings.new(Settings.default_path())
 	seen.set_value("maker_tour_done", true)
 	seen.save()
-	var scene: Node = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+	var folder: String = str(T.options().get("game_data", ""))
+	if folder.is_empty():
+		t.blocked("need --game_data")
+		t.finish(self)
+		return
+	var scene: Launcher = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+	scene.scan_on_ready = false
+	scene.make_art = false
 	root.add_child(scene)
-	for i: int in range(120):
+	scene.show_results(GameFinder.new().scan_folder(folder))
+	for i: int in range(3):
 		await process_frame
 	scene.call("open_maker")
 	for i: int in range(20):

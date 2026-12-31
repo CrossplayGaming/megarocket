@@ -24,13 +24,27 @@ func _go() -> void:
 		t.blocked("no --game_data folder given")
 		t.finish(self)
 		return
-	for id: String in ["keen1", "keen4", "kdreams"]:
+	for id: String in ["keen1", "keen2", "keen4", "kdreams"]:
 		var m: MakerModel = MakerModel.new()
 		if not m.open(id, root_dir.path_join(id)):
 			t.ok("%s opens (%s)" % [id, m.error], false)
 			continue
 		var tr: MakerTerrain = m.terrain
 		var tp: int = m.parts.tile_plane()
+		# Both ends and the middle of a thin ledge need a solid top. Keen 2
+		# used to put a wall in the middle and Dreams used open end caps.
+		var gaps: int = 0
+		for i: int in range(tr.styles.size()):
+			if tr.styles[i].tops.is_empty():
+				continue
+			for bits: int in [0, 2, 10, 8]:
+				for x: int in range(tr.styles[i].period.x):
+					for y: int in range(tr.styles[i].period.y):
+						if m.parts.props(tr.piece(i, bits, x, y) & 0xFFFF).n == 0:
+							gaps += 1
+		t.ok("%s: painted ledges have no gaps where a top is available" % id, gaps == 0 and not tr.styles[0].tops.is_empty())
+		if id == "keen2":
+			continue
 		# agreement with id's own levels
 		var same: int = 0
 		var all: int = 0

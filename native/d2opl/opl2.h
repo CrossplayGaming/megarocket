@@ -49,5 +49,7 @@ void opl2_write(Opl2Chip *chip, uint8_t reg, uint8_t value);
 
 /* One output sample at OPL2_SAMPLE_RATE, as a signed 16-bit value. */
 int16_t opl2_sample(Opl2Chip *chip);
+/* Advance once, returning the full mix and channel 0 separately before clipping. */
+int32_t opl2_mix(Opl2Chip *chip, int32_t *effect);
 
 #endif

@@ -38,7 +38,9 @@ void fragment() {
 			int tone = (code - slot * 40) / 8 - 1;
 			vec3 s = slots[slot];
 			vec3 shade = tone < 0 ? mix(s, vec3(1.0), 0.4) : s * (tone == 0 ? 1.0 : (tone == 1 ? 0.62 : 0.4));
-			float k = clamp(dot(c, vec3(1.0)) / max(dot(EGA[int(i)], vec3(1.0)), 0.05), 0.0, 1.0);
+			// Black has no brightness to measure. A dark RGB colour rounded to
+			// EGA black still has to show in Enhanced, and fade with the picture.
+			float k = i == 0.0 ? fade : clamp(dot(c, vec3(1.0)) / dot(EGA[int(i)], vec3(1.0)), 0.0, 1.0);
 			c = shade * k;
 		}
 		COLOR = vec4(c, COLOR.a);
@@ -64,6 +66,10 @@ var _shown_at: float = 0.0    # the machine's time when the newest list was firs
 var _card: PackedByteArray = PackedByteArray()
 var _black: ImageTexture = null
 var _overlay_tex: ImageTexture = null
+var _overlay_rect := Rect2i()
+var _overlay_card := PackedByteArray()
+var _last_palette := PackedByteArray()
+var _last_slots := PackedColorArray()
 const MAX_GAP: float = 0.25    # seconds between two refreshes past which nothing slides (a load, a pause)
 var _tiles: Array = []         # ImageTexture per tile
 var _mtiles: Dictionary = {}   # tile -> its masked texture
@@ -135,18 +141,24 @@ func show_frame(eng: Object, list: Dictionary, palette: PackedByteArray, machine
 		_shown_at = machine_t
 	_list = list
 	_machine_t = machine_t
-	_palette_image.set_data(16, 1, false, Image.FORMAT_RGB8, palette.slice(0, 48))
-	_palette_tex.update(_palette_image)
+	var changed: bool = palette != _last_palette
+	if changed:
+		_last_palette = palette.slice(0, 48)
+		_palette_image.set_data(16, 1, false, Image.FORMAT_RGB8, _last_palette)
+		_palette_tex.update(_palette_image)
 	if _stage != null and not _stage.is_identity():
-		var sum: int = 0
-		for k: int in range(48):
-			sum += palette[k]
 		var mat: ShaderMaterial = material as ShaderMaterial
-		mat.set_shader_parameter("fade", clampf(float(sum) / EGA_SUM, 0.0, 1.0))
-		var cols: PackedVector3Array = PackedVector3Array()
-		for c: Color in _stage.slot_colors:
-			cols.append(Vector3(c.r, c.g, c.b))
-		mat.set_shader_parameter("slots", cols)
+		if changed:
+			var sum: int = 0
+			for k: int in range(48):
+				sum += palette[k]
+			mat.set_shader_parameter("fade", clampf(float(sum) / EGA_SUM, 0.0, 1.0))
+		if _last_slots != _stage.slot_colors:
+			_last_slots = _stage.slot_colors.duplicate()
+			var cols := PackedVector3Array()
+			for c: Color in _last_slots:
+				cols.append(Vector3(c.r, c.g, c.b))
+			mat.set_shader_parameter("slots", cols)
 	queue_redraw()
 
 
@@ -276,13 +288,13 @@ func _draw_overlay(view: Vector2, scale: Vector2) -> void:
 	var r: Rect2i = list_overlay(_list).intersection(Rect2i(0, 0, VortDrawLayout.W, VortDrawLayout.H))
 	if r.size.x <= 0 or r.size.y <= 0 or _card.size() != VortDrawLayout.W * VortDrawLayout.H:
 		return
-	var px: PackedByteArray = PackedByteArray()
-	px.resize(r.size.x * r.size.y)
-	for y: int in range(r.size.y):
-		for x: int in range(r.size.x):
-			px[y * r.size.x + x] = _card[(r.position.y + y) * VortDrawLayout.W + r.position.x + x]
-	# kept until the next draw: the canvas draws it after this returns, and a texture freed by then is blank
-	_overlay_tex = _texture(px, PackedByteArray(), r.size.x, r.size.y)
+	# Window contents often stay exactly the same for hundreds of refreshes.
+	if r != _overlay_rect or _card != _overlay_card:
+		_overlay_rect = r
+		_overlay_card = _card
+		var src := Image.create_from_data(320, 200, false, Image.FORMAT_R8, _card)
+		var px := src.get_region(r).get_data()
+		_overlay_tex = _texture(px, PackedByteArray(), r.size.x, r.size.y)
 	var tex: ImageTexture = _overlay_tex
 	draw_texture_rect(tex, overlay_place(r, _camera(), view, view_w, scale), false)
 

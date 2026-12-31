@@ -104,10 +104,16 @@ func _go() -> void:
 	_key(KEY_RIGHT, false)
 	await _pause(0.3)
 	var saved_x: int = int(g.player.x)
+	# The compressed length can be a fraction of a map. Change a far-off
+	# info word so reloading unchanged level data cannot hide a short restore.
+	var last: int = g.mapwidth * g.mapheight - 1
+	var sentinel: int = int(g.mapsegs[2][last]) ^ 0x1200
+	g.mapsegs[2][last] = sentinel
 	await _tap(KEY_F8)
 	await _pause(0.6)
 	await _tap(KEY_Y)
 	t.ok("F8 and Y: QUICKSAV.KDR written in the player's folder", await _wait(func() -> bool: return FileAccess.file_exists(quick_file), 5.0))
+	g.mapsegs[2][last] = 0
 	await _tap(KEY_ENTER)    # Game Quicksaved
 	await _pause(0.5)
 	# a further walk, then F9, Y: Keen back where he was
@@ -125,6 +131,7 @@ func _go() -> void:
 	t.ok("F9 and Y: the level starts again from the quicksave, Keen where he was saved (%d)" % int(g.player.x),
 		await _wait(func() -> bool: return int(g.player.x) == saved_x and host.controls_live() and int(g.gamestate.mapon) == 2, 10.0))
 	await _pause(1.0)
+	t.ok("the last word of the third plane is restored", int(g.mapsegs[2][last]) == sentinel)
 	# Quicksave asks off: F8 saves at once
 	host.options.step("quicksave_confirm", 1)
 	var before: int = FileAccess.get_modified_time(quick_file)
@@ -142,11 +149,13 @@ func _go() -> void:
 	t.ok("with quicksave off, F8 does nothing", FileAccess.get_modified_time(quick_file) == before and host.controls_live())
 	host.stop()
 	await _wait(func() -> bool: return host.thread == null, 10.0)
+	var playback: WeakRef = weakref(host._playback) if host._playback != null else null
 	host.queue_free()
+	t.ok("playback released after the final mix", await _wait(func() -> bool: return playback == null or playback.get_ref() == null, 1.0))
 	DirAccess.remove_absolute(cfg)
-	if DirAccess.dir_exists_absolute(saves.path_join("kdreams")):
-		for name: String in DirAccess.get_files_at(saves.path_join("kdreams")):
-			DirAccess.remove_absolute(saves.path_join("kdreams").path_join(name))
-		DirAccess.remove_absolute(saves.path_join("kdreams"))
+	if DirAccess.dir_exists_absolute(saves.path_join(folder)):
+		for name: String in DirAccess.get_files_at(saves.path_join(folder)):
+			DirAccess.remove_absolute(saves.path_join(folder).path_join(name))
+		DirAccess.remove_absolute(saves.path_join(folder))
 	DirAccess.remove_absolute(saves)
 	t.finish(self)

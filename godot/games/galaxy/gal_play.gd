@@ -704,6 +704,8 @@ func CK_DebugKeys() -> bool:
 		else:
 			US_PrintCentered(CK_STRING("ck_str_noClippingOff"))
 			ck_keenObj.clipped = CLIP_normal
+		if get(&"options") != null:
+			call(&"shell_cheat_set", "no_clip", ck_keenObj.clipped == CLIP_not)
 		VH_UpdateScreen()
 		IN_WaitButton()
 		return true
@@ -3194,7 +3196,7 @@ func CK_KeenSetClipped(obj: CK_object) -> void:
 # Shooting
 
 func CK_SpawnShot(x: int, y: int, direction: int) -> void:
-	if ck_gameState.numShots == 0:
+	if ck_gameState.numShots == 0 and not cheat_infiniteAmmo:
 		SD_PlaySound(CK_SOUNDNUM("SOUND_KEENOUTOFAMMO"))
 		return
 

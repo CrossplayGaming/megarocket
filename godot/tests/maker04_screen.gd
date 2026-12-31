@@ -126,7 +126,9 @@ func _go() -> void:
 	await _frames(5)
 	var v: MakerView = m.view
 	var start: Vector2i = m.model.start_at()
-	t.eq("the cursor starts on Keen's start", v.cursor, start)
+	t.ok("new levels start with the ledge guide away from Keen", v.show_lesson() and v.cursor == start + Vector2i(3, -2))
+	await _first_build(m)
+	v.set_cursor(start)
 	await _button(JOY_BUTTON_DPAD_RIGHT)
 	await _button(JOY_BUTTON_DPAD_RIGHT)
 	await _button(JOY_BUTTON_DPAD_UP)
@@ -177,6 +179,7 @@ func _go() -> void:
 		Input.parse_input_event(e)
 		await _frames(3)
 	t.eq("a click paints the cell under the pointer", m.model.level.get_word(part[0], target.x, target.y), part[1])
+	await _editor_checks(m, part)
 	# play from the cursor (Y) and back, everything where it was
 	var level_before: KeenLevel = m.model.level.copy()
 	var zoom: float = v.zoom
@@ -186,7 +189,9 @@ func _go() -> void:
 	t.ok("the maker's screen is hidden while the game plays", not m._body.visible)
 	await _wait(func() -> bool: return m.model.trail.size() >= 1, 20.0)
 	if m.host != null:
-		m.host.stop()
+		m.back()
+		t.ok("Android Back sends Escape to the active test session", m.host._held.has(0x01))
+		await _button(JOY_BUTTON_RIGHT_STICK)
 	await _wait(func() -> bool: return m.host == null, 15.0)
 	await _frames(3)
 	t.ok("back in the editor: the level, the cursor, the zoom and the view as they were (%s %s %s %s / %s %s %s)" % [level_before.plane_difference(m.model.level),
@@ -213,11 +218,15 @@ func _go() -> void:
 	# the level's settings: the slot it plays as
 	await _button(JOY_BUTTON_START)
 	t.ok("the d-pad reaches Level settings", await _press_until(JOY_BUTTON_DPAD_DOWN, "Ask_Level_settings", 12))
+	var selection: Array = m.palette.part()
+	var recent: Array = m._recent.duplicate()
+	var position: Vector2i = m.view.cursor
 	await _button(JOY_BUTTON_A)
 	t.ok("Level settings: the level slots, level 1 focused (%s)" % _owner(), m.page == "slots" and await _wait(func() -> bool: return _owner() == "Slot_1", 2.0))
 	await _button(JOY_BUTTON_DPAD_DOWN)
 	await _button(JOY_BUTTON_A)
 	t.ok("the next slot chosen: back in the editor, playing as level 2, not yet saved", m.page == "editor" and m.model.number == 2 and m.model.dirty)
+	t.ok("changing the level slot preserves the cursor, palette and recent parts", m.view == v and m.view.cursor == position and m.palette.part() == selection and m._recent == recent)
 	await _key(KEY_ESCAPE)
 	t.ok("Escape opens the menu too", m.dialog != null)
 	t.ok("the d-pad reaches Back to your levels", await _press_until(JOY_BUTTON_DPAD_DOWN, "Ask_Back_to_your_levels", 12))
@@ -321,3 +330,141 @@ func _go() -> void:
 		t.ok("at %s: the launcher's scale %d, Keen Maker's %d" % [sz[0], MegaTheme.pixel_scale(sz[0]), MakerScreen.ui_scale(sz[0])],
 			MegaTheme.pixel_scale(sz[0]) == sz[1] and MakerScreen.ui_scale(sz[0]) == sz[2])
 	t.finish(self)
+
+
+## A new builder's route. Keep one ledge as a single undo step, play from
+## Keen's start, edit again, undo it, then play and return with touch controls.
+func _first_build(m: MakerScreen) -> void:
+	var v: MakerView = m.view
+	var initial: String = m.model.fingerprint()
+	var selected: Array = m.palette.part()
+	t.ok("the parts button and all tools have pixel symbols", m._cat_label.text == "Parts" and m._cat_label.icon != null
+		and m._tool_buttons.values().all(func(b: Button) -> bool: return b.icon != null))
+	await _button(JOY_BUTTON_LEFT_STICK)
+	await _button(JOY_BUTTON_A)
+	t.ok("choosing Ground keeps the suggested floor style", m.dialog == null and m.palette.part() == selected and v.show_lesson())
+	await _button(JOY_BUTTON_A)
+	t.ok("one block keeps the other three marks and does not claim success", v.show_lesson() and v.lesson_filled(0)
+		and not v.lesson_filled(1) and not m.status.text.contains("Ledge built!"))
+	await _button(JOY_BUTTON_RIGHT_STICK)
+	t.ok("Undo restores the empty guide", m.model.fingerprint() == initial and v.show_lesson() and not v.lesson_filled(0))
+	var held: InputEventJoypadButton = InputEventJoypadButton.new()
+	held.button_index = JOY_BUTTON_A
+	held.pressed = true
+	Input.parse_input_event(held)
+	await _frames(3)
+	for i: int in range(3):
+		await _button(JOY_BUTTON_DPAD_RIGHT)
+	held.pressed = false
+	Input.parse_input_event(held)
+	await _frames(3)
+	var built: String = m.model.fingerprint()
+	t.ok("following the first prompt paints a ledge and teaches Play and Jump", built != initial and not v.show_lesson()
+		and m.status.text.contains("Ledge built!") and m.status.text.contains("jump with A"))
+	await _key(KEY_F5)
+	t.ok("Play starts on the live draft", m.host != null and m._from_start)
+	if m.host == null:
+		return
+	await _wait(func() -> bool: return not m.model.trail.is_empty(), 15.0)
+	await _key(KEY_F12)
+	t.ok("F12 returns to the same draft", await _wait(func() -> bool: return m.host == null, 10.0)
+		and m.view == v and m.model.fingerprint() == built)
+	if m.host != null:
+		m.host.stop()
+		return
+	await _button(JOY_BUTTON_RIGHT_STICK)
+	t.ok("R3 takes back just that ledge and offers Redo", m.model.fingerprint() == initial and m.status.text.contains("Redo"))
+	var play: Button = m._page_box.find_child("Play", true, false)
+	play.pressed.emit()
+	if not t.ok("Play works again after Undo", m.host != null):
+		return
+	m.host.force_touch = true
+	m.host.connected_pads = func() -> Array: return []
+	await _frames(4)
+	var edit: Button = m.host.get_node("BackToMaker")
+	var overlay: TouchOverlay = m.host.overlay
+	for layout: String in ["standard", "swapped", "compact"]:
+		overlay.configure(layout, 50, 150, true)
+		await _frames(3)
+		var clear: bool = overlay.visible
+		for n: String in TouchOverlay.TOP_NAMES:
+			clear = clear and not edit.get_rect().intersects(overlay.button_rect(n))
+		t.ok("Edit leaves the touch controls clear (%s)" % layout, clear)
+	for down: bool in [true, false]:
+		var finger: InputEventScreenTouch = InputEventScreenTouch.new()
+		finger.position = edit.get_global_rect().get_center()
+		finger.index = 1
+		finger.pressed = down
+		Input.parse_input_event(finger)
+		await _frames(2)
+	t.ok("tapping Edit goes straight back to building", await _wait(func() -> bool: return m.host == null, 10.0) and m.view == v)
+	if m.host != null:
+		m.host.stop()
+		await _frames(5)
+
+
+func _editor_checks(m: MakerScreen, part: Array) -> void:
+	var v: MakerView = m.view
+	var start: Vector2i = v.cursor
+	var raw: int = m.palette.category
+	await _key(KEY_C)
+	await _frames(4)
+	t.ok("the parts box has all kinds and opens on the current one", m.dialog != null
+		and m.dialog.find_child("KindsGrid", true, false).get_child_count() == m.model.parts.categories.size() and _owner() == "Kind_%d" % raw)
+	await _button(JOY_BUTTON_B)
+	await _button(JOY_BUTTON_LEFT_STICK)
+	t.ok("clicking the left stick opens the same parts box", m.dialog != null and _owner() == "Kind_%d" % raw)
+	await _button(JOY_BUTTON_B)
+	await _trigger(JOY_AXIS_TRIGGER_LEFT)
+	await _trigger(JOY_AXIS_TRIGGER_RIGHT)
+	t.eq("returning to a kind remembers the part", m.palette.part(), part)
+	t.eq("direct palette hit including the last row", m.palette.index_at(m.palette.rect_of(m.palette.index).get_center()), m.palette.index)
+	v.set_zoom(3.0)
+	v.set_cursor(start)
+	var scroll: Vector2 = v.scroll
+	await _key(KEY_Z)
+	t.ok("overview fits the map", v.whole_shown() and v.in_overview())
+	await _key(KEY_Z)
+	t.ok("overview restores the actual zoom and location", v.zoom == 3.0 and v.scroll == scroll and not v.in_overview())
+	v.set_zoom(2.0)
+	var p: Vector2i = start + Vector2i(1, -3)
+	v.set_cursor(p)
+	var before: KeenLevel = m.model.level.copy()
+	# Deliver only a press and a release, as can happen when a fast drag skips frames.
+	for down: bool in [true, false]:
+		var ev: InputEventMouseButton = InputEventMouseButton.new()
+		ev.button_index = MOUSE_BUTTON_LEFT
+		ev.pressed = down
+		ev.position = v._cell_rect(p if down else p + Vector2i(5, 0)).get_center()
+		v._gui_input(ev)
+	var complete: bool = true
+	for x: int in range(p.x, p.x + 6):
+		complete = complete and m.model.level.get_word(part[0], x, p.y) == part[1]
+	t.ok("a quick drag paints every cell in one undo", complete and m.model.undo() and before.plane_difference(m.model.level) == "")
+	await _frames(2)
+	m.set_tool("rect")
+	await _button(JOY_BUTTON_A)
+	await _button(JOY_BUTTON_B)
+	t.ok("B cancels a pending rectangle without erasing", v.anchor.x < 0 and before.plane_difference(m.model.level) == "")
+	var keen: Vector2i = m.model.start_at()
+	v.set_cursor(keen)
+	await _button(JOY_BUTTON_B)
+	t.ok("the eraser protects Keen's start and says how to move it", m.model.start_at() == keen and m.status.text.contains("move his start"))
+	m.set_tool("paint")
+	v.set_cursor(start)
+	root.size = Vector2i(960, 540)
+	await _frames(5)
+	m.open_menu()
+	await _frames(5)
+	var sc: ScrollContainer = m.dialog.find_child("DialogScroll", true, false)
+	t.ok("the menu fits a short display", sc.get_global_rect().end.y <= root.size.y)
+	t.ok("the last menu choice can be reached on a short display", await _press_until(JOY_BUTTON_DPAD_DOWN, "Ask_Back_to_your_levels", 14))
+	await _frames(5)
+	var focused: Rect2 = root.gui_get_focus_owner().get_global_rect()
+	t.ok("the menu scrolls the focused choice into view", focused.end.y <= root.size.y)
+	await _button(JOY_BUTTON_B)
+	root.size = Vector2i(1280, 720)
+	await _frames(5)
+	v.set_cursor(start)
+	m._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	t.ok("a phone pause saves the draft without leaving the editor", not m.model.dirty and FileAccess.file_exists(m.model.path) and m.page == "editor")
